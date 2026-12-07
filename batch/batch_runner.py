@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-歩み値 一括集計 呼び出し係 v1.0
+歩み値 一括集計 呼び出し係 v1.6
 ──────────────────────────────────
 集計の計算そのものは一切持たない。原本 tick_value_summary.py を
 1銘柄ずつそのまま実行し、その出力を集めて表にするだけの係である。
@@ -25,7 +25,7 @@ import sys
 import zipfile
 from datetime import datetime, timezone, timedelta
 
-RUNNER_VERSION = "v1.5"
+RUNNER_VERSION = "v1.6"
 SCHEMA_VERSION = "1.0"
 
 # 集計ルールの互換の区分。判定に使う数値の意味が変わる改定のときだけ、
@@ -639,6 +639,9 @@ _G1 = ['機関高_金額', '機関高_比率', '機関高_買い', '機関高_�
 _G2 = ['当日終値', '当日高値', '当日安値', '最大出来高価格帯',
        'ザラバ機関買い比率', 'TWAP検出件数']
 _G3 = ['基本', '追加', '反証（減点）']
+# v1.6：原本がすでに計算している始値と出来高合計（株数）を、CSVの末尾に足す。
+# 集計ブック Ver4.16 の記録シート AD列（当日始値）・AE列（当日出来高）にそろえてある。
+_G4 = ['当日始値', '当日出来高']
 
 
 def _csv_text(codes):
@@ -647,10 +650,12 @@ def _csv_text(codes):
     w = _csv.writer(buf, lineterminator='\n')
     w.writerow(['', '', ''] + ['①機関・個人の売買'] + [''] * (len(_G1) - 1)
                + [''] + ['②価格と執行'] + [''] * (len(_G2) - 1) + ['']
-               + ['③買いスコアの内訳'] + [''] * (len(_G3) - 1))
+               + ['③買いスコアの内訳'] + [''] * (len(_G3) - 1)
+               + ['④始値と出来高'] + [''] * (len(_G4) - 1))
     w.writerow(['日付', '銘柄コード', '銘柄名'] + ['①_' + c for c in _G1]
                + [''] + ['②_' + c for c in _G2] + ['状態']
-               + ['③_' + c for c in _G3])
+               + ['③_' + c for c in _G3]
+               + ['④_' + c for c in _G4])
     for code in codes:
         r = _RESULTS.get(code)
         if not r:
@@ -658,14 +663,18 @@ def _csv_text(codes):
         head = [_TODAY, code, r.get('name', '')]
         if r.get('status') != '完了':
             w.writerow(head + [''] * 15 + [''] + [''] * 6
-                       + ['エラー: ' + str(r.get('error', ''))] + [''] * len(_G3))
+                       + ['エラー: ' + str(r.get('error', ''))] + [''] * len(_G3)
+                       + [''] * len(_G4))
             continue
         p1 = r.get('paste1') or [''] * 15
         p2 = r.get('paste2') or [''] * 6
         bs = r.get('buy_score') or {}
         p3 = [bs.get(k) if bs.get(k) is not None else ''
               for k in ('base', 'extra', 'counter_total')]
-        w.writerow(head + list(p1) + [''] + list(p2) + ['完了'] + p3)
+        bb = r.get('basic') or {}
+        p4 = [bb.get(k) if bb.get(k) is not None else ''
+              for k in ('opening_price', 'volume')]
+        w.writerow(head + list(p1) + [''] + list(p2) + ['完了'] + p3 + p4)
     return buf.getvalue()
 
 
