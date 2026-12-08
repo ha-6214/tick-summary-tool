@@ -6,7 +6,7 @@
  */
 'use strict';
 
-const APP_VERSION = 'v1.0';
+const APP_VERSION = 'v1.1';   // v1.1：判定シートの値が空の行を「合わない行」と数えない
 const DEF_DAYS = 60;
 const RATIOS = [2, 3, 4, 5, 10, 20, 25, 50, 100];
 const MISSING_WARN = 5;          // 表示期間に欠けた営業日がこの日数以上ならお知らせ
@@ -133,7 +133,10 @@ async function readBook(file) {
     if (J) {
       // 判定シートは記録シートと同じ行番号で対応する。日付とコードが合わない行は判定を使わない
       const j = jud[i - hR.hr + hJ.hr];
-      if (j && toDate(j[J.date]) === date && codeStr(j[J.code]) === code) {
+      const jd = j ? toDate(j[J.date]) : null, jc = j ? codeStr(j[J.code]) : '';
+      if (!jd && !jc) {
+        // 判定シートの値がまだ計算されていない行（開いて保存する前のファイルなど）。ずれとは数えない
+      } else if (jd === date && jc === code) {
         for (const k of ['U', 'V', 'W', 'X', 'AA', 'F']) {
           const v = J[k] >= 0 ? j[J[k]] : null;
           o[k] = v == null ? '' : String(v);
