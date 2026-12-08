@@ -6,7 +6,11 @@
  */
 'use strict';
 
-const APP_VERSION = 'v1.1';   // v1.1：判定シートの値が空の行を「合わない行」と数えない
+const APP_VERSION = 'v1.2';
+// v1.1：判定シートの値が空の行を「合わない行」と数えない
+// v1.2：記録が途中から始まる銘柄は横軸を最初の記録日から／中段の説明と凡例を枠の外へ／▼が切れないよう余白／PDFを小さく
+const PDF_SCALE = 1.6;     // PDFに貼る画像：2240×1600（A4横で約200dpi）
+const PDF_QUALITY = 0.85;
 const DEF_DAYS = 60;
 const RATIOS = [2, 3, 4, 5, 10, 20, 25, 50, 100];
 const MISSING_WARN = 5;          // 表示期間に欠けた営業日がこの日数以上ならお知らせ
@@ -280,15 +284,18 @@ function fmtTick(v) {
   return String(+v.toFixed(a >= 10 ? 1 : 2));
 }
 
-function drawChart(stock, cal, days) {
-  const W = 1400, H = 1000, SC = 2;
+function drawChart(stock, cal, days, scale) {
+  const W = 1400, H = 1000, SC = scale || 2;
   const cv = document.createElement('canvas');
   cv.width = W * SC; cv.height = H * SC;
   const g = cv.getContext('2d');
   g.scale(SC, SC);
   g.fillStyle = C.bg; g.fillRect(0, 0, W, H);
 
-  const win = cal.slice(-days);
+  // 記録が表示期間の途中から始まる銘柄は、横軸をその銘柄の最初の記録日から始める
+  let win = cal.slice(-days);
+  const first = stock.rows.length ? stock.rows[0].date : win[0];
+  if (first > win[0]) win = win.filter((d) => d >= first);
   const pos = new Map(win.map((d, i) => [d, i]));
   const n = win.length;
   const pts = [];
@@ -296,7 +303,7 @@ function drawChart(stock, cal, days) {
   const fullLen = stock.rows.length;
 
   const PL = 82, PR = 1385;
-  const P = { main: [76, 594], vol: [616, 778], net: [800, 962] };
+  const P = { main: [76, 588], vol: [618, 778], net: [800, 962] };
   const X = (i) => PL + ((i + 1) / (n + 1)) * (PR - PL);
   const U = (PR - PL) / (n + 1);
   const font = (s, w) => { g.font = `${w || 400} ${s}px ${FONT}`; };
@@ -432,7 +439,7 @@ function drawChart(stock, cal, days) {
 
   // ---- 中段：売買代金
   const vmax = Math.max(1e-9, ...pts.map((p) => (isNaN(p.turnover) ? 0 : p.turnover * 1.04)), ...pts.map((p) => (isNaN(p.ma20) ? 0 : p.ma20)));
-  const V = frame('vol', 0, vmax * 1.05, 4);
+  const V = frame('vol', 0, vmax * 1.16, 4);   // 上に余白を取り、いちばん高い棒の▼が切れないようにする
   vgrid('vol');
   clip('vol');
   pts.forEach((p) => {
@@ -444,11 +451,18 @@ function drawChart(stock, cal, days) {
   pts.forEach((p) => { if ((ratioAt.get(p.i) || 0) >= 1.5) marker('v', X(p.i), V.Y(p.turnover * 1.04) - 4, msz(22), C.spike, true); });
   g.restore();
   spine('vol');
-  font(11); g.textBaseline = 'top'; g.textAlign = 'left'; g.fillStyle = C.sub;
-  g.fillText('青＝機関買い越し　薄色＝機関売り越し', PL + 8, V.t + 8);
-  g.textAlign = 'right'; g.fillStyle = C.spike;
-  g.fillText('▼・強調色の日付＝売買代金が20日平均の1.5倍以上の日', PR - 8, V.t + (V.b - V.t) * 0.2 + 6);
-  legendBox(PR - 8, V.t + 6, [['line', C.ma, '20日平均']], 'right');
+  // 説明と凡例は中段の枠の外（上段との間）に置き、棒に重ならないようにする
+  {
+    const yy = V.t - 11;
+    font(11); g.textBaseline = 'middle'; g.textAlign = 'left'; g.fillStyle = C.sub;
+    const t1 = '青＝機関買い越し　薄色＝機関売り越し';
+    g.fillText(t1, PL + 2, yy);
+    const lx = PL + 2 + g.measureText(t1).width + 18;
+    g.strokeStyle = C.ma; g.lineWidth = 1.1 * PT; g.beginPath(); g.moveTo(lx, yy); g.lineTo(lx + 24, yy); g.stroke();
+    font(11); g.fillStyle = C.sub; g.textAlign = 'left'; g.textBaseline = 'middle'; g.fillText('20日平均', lx + 30, yy);
+    g.textAlign = 'right'; g.fillStyle = C.spike;
+    g.fillText('▼・強調色の日付＝売買代金が20日平均の1.5倍以上の日', PR - 2, yy);
+  }
 
   // ---- 下段：ネット率
   const nv = [0];
@@ -648,10 +662,11 @@ async function makePdf() {
   for (let k = 0; k < S.charts.length; k++) {
     setStatus(`PDFを作っています（${k + 1} / ${S.charts.length}）…`);
     await sleep();
-    const cv = drawChart(S.charts[k].stock, S.merged.cal, days);
+    // PDFは約200dpi（試作と同じ）・画質0.85で貼り、ファイルを小さくする。PNGは今までどおり2800×2000
+    const cv = drawChart(S.charts[k].stock, S.merged.cal, days, PDF_SCALE);
     if (k > 0) doc.addPage();
     doc.setFillColor(58, 58, 58); doc.rect(0, 0, 297, 210, 'F');
-    doc.addImage(cv.toDataURL('image/jpeg', 0.92), 'JPEG', 5, 2.5, 287, 205);
+    doc.addImage(cv.toDataURL('image/jpeg', PDF_QUALITY), 'JPEG', 5, 2.5, 287, 205);
   }
   const name = `EMAバンド_${latestTag()}.pdf`;
   doc.save(name);
