@@ -1,0 +1,729 @@
+/*
+ * EMAバンド画像作成（ブラウザ版）
+ * 入力：歩み値集計表（xlsx、複数可。記録シートと判定シートだけを読む）と銘柄リスト（md）
+ * 出力：全銘柄のPDF（A4横・1ページ1銘柄・リストの順）と、PNG出力に○の銘柄のPNG（zip）
+ * 表示の仕様は Python の試作（ema_band_chart.py の dark 表示）に合わせている
+ */
+'use strict';
+
+const APP_VERSION = 'v1.0';
+const DEF_DAYS = 60;
+const RATIOS = [2, 3, 4, 5, 10, 20, 25, 50, 100];
+const MISSING_WARN = 5;          // 表示期間に欠けた営業日がこの日数以上ならお知らせ
+const FONT = '"Noto Sans JP","Noto Sans CJK JP","Hiragino Sans","Yu Gothic UI","Yu Gothic","Meiryo",sans-serif';
+
+const REC_COLS = {
+  date: '日付', code: 'コード', name: '銘柄名', open: '当日始値', close: '当日終値', high: '当日高値',
+  low: '当日安値', poc: '最大出来高価格帯', total: '合計金額',
+  ihb: '機関高_買い', imb: '機関中_買い', ihs: '機関高_売り', ims: '機関中_売り', rb: '個人_買い', rs: '個人_売り',
+};
+const REC_NEED = ['date', 'code', 'close', 'high', 'low', 'poc', 'total', 'ihb', 'imb', 'ihs', 'ims', 'rb', 'rs'];
+const JUD_COLS = {
+  date: '日付', code: 'コード',
+  U: '新押し目（下落×大口買い×個人売り）', V: '要注意（安値引け×TWAP）', W: '逆行吸収（補助）',
+  X: '機関吸収型押し目（補助）', AA: '上昇×大口買い（補助）', F: '見送り判定',
+};
+
+// dark 表示の色（試作と同じ）
+const C = {
+  bg: '#3a3a3a', ax: '#000000', fg: '#ffffff', sub: '#dddddd', grid: '#262626', spine: '#666666',
+  band20: '#b8860b', band5: '#2aa1b3', ema20: '#f5d000', ema5: '#5fd3f3',
+  green: '#2fd04a', red: '#ff3b52', up: '#33dd33', dn: '#e8303f', poc: '#9d4edd', spike: '#ffd84d',
+  u: '#7CFC00', aux: '#cfcfcf', v: '#ffa500', f: '#9a9a9a',
+  vin: '#4da3ff', vout: '#7a5560', ma: '#f5d000', inst: '#4da3ff', ret: '#ff9f43',
+  zero: '#666666', a20: 0.35, a5: 0.35, agap: 0.75, axleg: '#1a1a1a',
+};
+const PT = 1.389;               // 試作の1ポイントを、この図の座標（1400×1000）に直す倍率
+
+const S = {
+  books: [],        // 読み込んだブック {name, rows, first, last, judgeOk, mismatch}
+  bookNames: '',
+  list: null,       // [{code, name, png}]
+  merged: null,     // {byCode: Map, cal: [], notices: []}
+  charts: [],       // 作成できた銘柄 [{code, name, png, d}]
+  notices: [],
+  idx: 0,
+};
+
+const $ = (id) => document.getElementById(id);
+const sleep = () => new Promise((r) => setTimeout(r, 0));
+
+/* ---------- 値の読み取り ---------- */
+function num(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : NaN;
+  if (typeof v === 'string' && v.trim() !== '') {
+    const x = parseFloat(v.replace(/[,，]/g, ''));
+    return Number.isFinite(x) ? x : NaN;
+  }
+  return NaN;
+}
+function pad2(n) { return String(n).padStart(2, '0'); }
+function toDate(v) {
+  if (typeof v === 'number' && v > 20000 && v < 80000) {
+    const d = new Date(Date.UTC(1899, 11, 30) + Math.round(v) * 864e5);
+    return d.toISOString().slice(0, 10);
+  }
+  if (v instanceof Date && !isNaN(v)) return `${v.getFullYear()}-${pad2(v.getMonth() + 1)}-${pad2(v.getDate())}`;
+  if (typeof v === 'string') {
+    const m = v.match(/(\d{4})[\/\-.年](\d{1,2})[\/\-.月](\d{1,2})/);
+    if (m) return `${m[1]}-${pad2(m[2])}-${pad2(m[3])}`;
+  }
+  return null;
+}
+function codeStr(v) {
+  if (v === null || v === undefined) return '';
+  if (typeof v === 'number') return String(Math.round(v));
+  return String(v).trim();
+}
+const md = (d) => `${d.slice(5, 7)}/${d.slice(8, 10)}`;
+const ymdSlash = (d) => d.replace(/-/g, '/');
+const ymd8 = (d) => d.replace(/-/g, '');
+const has = (s, w) => typeof s === 'string' && s.includes(w);
+
+function headerMap(rows, cols) {
+  for (let r = 0; r < Math.min(rows.length, 6); r++) {
+    const row = rows[r] || [];
+    const idx = {};
+    row.forEach((c, i) => { if (typeof c === 'string') idx[c.trim()] = i; });
+    if ('日付' in idx && 'コード' in idx) {
+      const map = {};
+      for (const [k, name] of Object.entries(cols)) map[k] = name in idx ? idx[name] : -1;
+      return { hr: r, map };
+    }
+  }
+  return null;
+}
+
+/* ---------- ブックの読み込み ---------- */
+async function readBook(file) {
+  const buf = await file.arrayBuffer();
+  const wb = XLSX.read(buf, {
+    type: 'array', sheets: ['記録', '判定'], dense: true,
+    cellFormula: false, cellHTML: false, cellText: false, cellStyles: false,
+  });
+  if (!wb.Sheets['記録']) throw new Error(`${file.name}：記録シートが見つかりません`);
+  const opt = { header: 1, raw: true, defval: null, blankrows: true };
+  const rec = XLSX.utils.sheet_to_json(wb.Sheets['記録'], opt);
+  const jud = wb.Sheets['判定'] ? XLSX.utils.sheet_to_json(wb.Sheets['判定'], opt) : null;
+
+  const hR = headerMap(rec, REC_COLS);
+  if (!hR) throw new Error(`${file.name}：記録シートの見出し（日付・コード）が見つかりません`);
+  const miss = REC_NEED.filter((k) => hR.map[k] < 0).map((k) => REC_COLS[k]);
+  if (miss.length) throw new Error(`${file.name}：記録シートに次の列がありません：${miss.join('、')}`);
+  const hJ = jud ? headerMap(jud, JUD_COLS) : null;
+
+  const R = hR.map, J = hJ ? hJ.map : null;
+  const rows = [];
+  let mismatch = 0, judgeFilled = 0;
+  for (let i = hR.hr + 1; i < rec.length; i++) {
+    const r = rec[i];
+    if (!r) continue;
+    const code = codeStr(r[R.code]);
+    const date = toDate(r[R.date]);
+    if (!code || !date) continue;
+    const o = {
+      date, code, name: R.name >= 0 && r[R.name] != null ? String(r[R.name]) : '',
+      open: R.open >= 0 ? num(r[R.open]) : NaN,
+      close: num(r[R.close]), high: num(r[R.high]), low: num(r[R.low]), poc: num(r[R.poc]),
+      turnover: num(r[R.total]) / 1e8,
+      inst: num(r[R.ihb]) + num(r[R.imb]) - num(r[R.ihs]) - num(r[R.ims]),
+      ret: num(r[R.rb]) - num(r[R.rs]),
+      U: '', V: '', W: '', X: '', AA: '', F: '',
+    };
+    if (J) {
+      // 判定シートは記録シートと同じ行番号で対応する。日付とコードが合わない行は判定を使わない
+      const j = jud[i - hR.hr + hJ.hr];
+      if (j && toDate(j[J.date]) === date && codeStr(j[J.code]) === code) {
+        for (const k of ['U', 'V', 'W', 'X', 'AA', 'F']) {
+          const v = J[k] >= 0 ? j[J[k]] : null;
+          o[k] = v == null ? '' : String(v);
+        }
+        if (o.U || o.V || o.F || o.W || o.X || o.AA) judgeFilled++;
+      } else {
+        mismatch++;
+      }
+    }
+    rows.push(o);
+  }
+  if (!rows.length) throw new Error(`${file.name}：記録シートにデータがありません`);
+  const dates = rows.map((x) => x.date).sort();
+  return {
+    name: file.name, rows, first: dates[0], last: dates[dates.length - 1],
+    hasJudge: !!hJ, judgeFilled, mismatch,
+  };
+}
+
+/* ---------- 銘柄リスト ---------- */
+function parseList(text) {
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith('|'));
+  const cells = lines.map((l) => l.replace(/^\||\|$/g, '').split('|').map((c) => c.trim()));
+  const hi = cells.findIndex((c) => c.includes('銘柄コード'));
+  if (hi < 0) throw new Error('銘柄リストに「銘柄コード」の見出しがありません');
+  const h = cells[hi];
+  const ic = h.indexOf('銘柄コード'), iname = h.indexOf('銘柄名称'), ipng = h.indexOf('PNG出力');
+  const out = [], seen = new Set();
+  for (const c of cells.slice(hi + 1)) {
+    if (/^[-:\s]*$/.test(c.join(''))) continue;
+    const code = (c[ic] || '').trim();
+    if (!code || code === '-' || seen.has(code)) continue;
+    seen.add(code);
+    out.push({ code, name: iname >= 0 ? (c[iname] || '').trim() : '', png: ipng >= 0 && (c[ipng] || '').includes('○') });
+  }
+  if (!out.length) throw new Error('銘柄リストに銘柄がありません');
+  return out;
+}
+
+/* ---------- 複数ブックの結合 ---------- */
+function mergeBooks(books) {
+  const notices = [];
+  const order = [...books].sort((a, b) => (a.last < b.last ? -1 : a.last > b.last ? 1 : 0));
+  const map = new Map();
+  const diffs = new Map();
+  for (const b of order) {
+    for (const r of b.rows) {
+      const key = r.date + '|' + r.code;
+      const old = map.get(key);
+      if (old && old.src !== b.name) {
+        const same = ['close', 'high', 'low'].every((k) => (isNaN(old[k]) && isNaN(r[k])) || Math.abs(old[k] - r[k]) < 1e-9);
+        if (!same) {
+          const dk = `${old.src}→${b.name}`;
+          diffs.set(dk, (diffs.get(dk) || 0) + 1);
+        }
+      }
+      map.set(key, { ...r, src: b.name });   // 最新データの日が新しいブックの行を使う
+    }
+  }
+  for (const [k, n] of diffs) {
+    const [a, b] = k.split('→');
+    notices.push(`${a} と ${b} で、同じ銘柄・同じ日の値が違う行が ${n} 件あります（新しいほうの ${b} の値を使いました）`);
+  }
+  const byCode = new Map();
+  const calSet = new Set();
+  for (const r of map.values()) {
+    calSet.add(r.date);
+    if (!byCode.has(r.code)) byCode.set(r.code, []);
+    byCode.get(r.code).push(r);
+  }
+  for (const a of byCode.values()) a.sort((x, y) => (x.date < y.date ? -1 : 1));
+  const cal = [...calSet].sort();
+  return { byCode, cal, notices };
+}
+
+/* ---------- 銘柄ごとの計算 ---------- */
+function emaArr(a, n) {
+  const k = 2 / (n + 1);
+  let e = NaN;
+  return a.map((x) => {
+    if (isNaN(x)) return e;
+    e = isNaN(e) ? x : x * k + e * (1 - k);
+    return e;
+  });
+}
+function rollMean(a, n, minp) {
+  return a.map((_, i) => {
+    let s = 0, c = 0;
+    for (let j = Math.max(0, i - n + 1); j <= i; j++) if (!isNaN(a[j])) { s += a[j]; c++; }
+    return c >= minp ? s / c : NaN;
+  });
+}
+
+function prepare(code, name, src, notices) {
+  let rows = src.filter((r) => r.close > 0 && !isNaN(r.high) && !isNaN(r.low)).map((r) => ({ ...r }));
+  if (!rows.length) return null;
+  // 分割・併合：終値が前の記録の約1/k（または約k倍）なら、それより前の株価をkで割る（掛ける）
+  const P = ['open', 'close', 'high', 'low', 'poc'];
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i].close / rows[i - 1].close;
+    if (r >= 0.6 && r <= 1.7) continue;
+    const split = r < 0.6;
+    const raw = split ? 1 / r : r;
+    const k = RATIOS.reduce((b, c) => (Math.abs(raw - c) / c < Math.abs(raw - b) / b ? c : b));
+    if (Math.abs(raw - k) / k < 0.15) {
+      for (let j = 0; j < i; j++) for (const p of P) if (!isNaN(rows[j][p])) rows[j][p] = split ? rows[j][p] / k : rows[j][p] * k;
+      notices.push(`${code}：${md(rows[i].date)}に終値が約${split ? '1/' + k : k + '倍'}。${split ? '分割' : '併合'}として補正しました`);
+    } else {
+      notices.push(`${code}：${md(rows[i].date)}の値動き（前の記録の${r.toFixed(2)}倍）が標準の比率に合いません。補正せず表示します`);
+    }
+  }
+  for (let i = 0; i < rows.length; i++) {
+    const prev = i > 0 ? rows[i - 1].close : rows[i].close;
+    if (isNaN(rows[i].open) || rows[i].open <= 0) rows[i].open = prev;
+  }
+  const col = (k) => rows.map((r) => r[k]);
+  const out = { hi5: emaArr(col('high'), 5), lo5: emaArr(col('low'), 5), cl5: emaArr(col('close'), 5),
+    hi20: emaArr(col('high'), 20), lo20: emaArr(col('low'), 20), cl20: emaArr(col('close'), 20),
+    ma20: rollMean(col('turnover'), 20, 5) };
+  rows.forEach((r, i) => {
+    for (const k of Object.keys(out)) r[k] = out[k][i];
+    r.gap = r.lo5 > r.hi20 ? 1 : r.hi5 < r.lo20 ? -1 : 0;
+  });
+  return { code, name: name || rows[rows.length - 1].name, rows };
+}
+
+/* ---------- 描画 ---------- */
+function niceTicks(lo, hi, maxN) {
+  const span = hi - lo;
+  if (!(span > 0)) return [lo];
+  const raw = span / maxN;
+  const p = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 2.5, 5, 10].map((m) => m * p).find((s) => span / s <= maxN) || 10 * p;
+  const out = [];
+  for (let v = Math.ceil(lo / step) * step; v <= hi + step * 1e-9; v += step) out.push(Math.round(v / step) * step);
+  return out;
+}
+function fmtTick(v) {
+  const a = Math.abs(v);
+  if (a >= 100 || Number.isInteger(v)) return String(Math.round(v));
+  return String(+v.toFixed(a >= 10 ? 1 : 2));
+}
+
+function drawChart(stock, cal, days) {
+  const W = 1400, H = 1000, SC = 2;
+  const cv = document.createElement('canvas');
+  cv.width = W * SC; cv.height = H * SC;
+  const g = cv.getContext('2d');
+  g.scale(SC, SC);
+  g.fillStyle = C.bg; g.fillRect(0, 0, W, H);
+
+  const win = cal.slice(-days);
+  const pos = new Map(win.map((d, i) => [d, i]));
+  const n = win.length;
+  const pts = [];
+  stock.rows.forEach((r) => { if (pos.has(r.date)) pts.push({ ...r, i: pos.get(r.date) }); });
+  const fullLen = stock.rows.length;
+
+  const PL = 82, PR = 1385;
+  const P = { main: [76, 594], vol: [616, 778], net: [800, 962] };
+  const X = (i) => PL + ((i + 1) / (n + 1)) * (PR - PL);
+  const U = (PR - PL) / (n + 1);
+  const font = (s, w) => { g.font = `${w || 400} ${s}px ${FONT}`; };
+
+  function frame(key, lo, hi, nt) {
+    const [t, b] = P[key];
+    g.fillStyle = C.ax; g.fillRect(PL, t, PR - PL, b - t);
+    const Y = (v) => b - ((v - lo) / (hi - lo)) * (b - t);
+    const ticks = niceTicks(lo, hi, nt).filter((v) => v >= lo && v <= hi);
+    g.strokeStyle = C.grid; g.lineWidth = 1;
+    font(13); g.fillStyle = C.sub; g.textAlign = 'right'; g.textBaseline = 'middle';
+    ticks.forEach((v) => {
+      const y = Y(v);
+      g.beginPath(); g.moveTo(PL, y); g.lineTo(PR, y); g.stroke();
+      g.beginPath(); g.moveTo(PL - 5, y); g.lineTo(PL, y); g.strokeStyle = C.sub; g.stroke(); g.strokeStyle = C.grid;
+      g.fillText(fmtTick(v), PL - 8, y);
+    });
+    return { t, b, Y };
+  }
+  function spine(key) {
+    const [t, b] = P[key];
+    g.strokeStyle = C.spine; g.lineWidth = 1; g.strokeRect(PL, t, PR - PL, b - t);
+  }
+  function clip(key) { const [t, b] = P[key]; g.save(); g.beginPath(); g.rect(PL, t, PR - PL, b - t); g.clip(); }
+  function poly(xy, color, alpha) {
+    if (xy.length < 3) return;
+    g.globalAlpha = alpha; g.fillStyle = color; g.beginPath();
+    xy.forEach(([x, y], k) => (k ? g.lineTo(x, y) : g.moveTo(x, y)));
+    g.closePath(); g.fill(); g.globalAlpha = 1;
+  }
+  function band(Y, top, bot, color, alpha) {
+    const ok = pts.filter((p) => !isNaN(p[top]) && !isNaN(p[bot]));
+    poly(ok.map((p) => [X(p.i), Y(p[top])]).concat(ok.slice().reverse().map((p) => [X(p.i), Y(p[bot])])), color, alpha);
+  }
+  function fillWhere(Y, top, bot, color, alpha) {   // top>bot の所だけ塗る（境目は直線で補う）
+    for (let k = 1; k < pts.length; k++) {
+      const a = pts[k - 1], b = pts[k];
+      const da = a[top] - a[bot], db = b[top] - b[bot];
+      if (isNaN(da) || isNaN(db) || (da <= 0 && db <= 0)) continue;
+      const xa = X(a.i), xb = X(b.i);
+      if (da > 0 && db > 0) {
+        poly([[xa, Y(a[top])], [xb, Y(b[top])], [xb, Y(b[bot])], [xa, Y(a[bot])]], color, alpha);
+      } else {
+        const t = da / (da - db), xc = xa + (xb - xa) * t, yc = Y(a[bot] + (b[bot] - a[bot]) * t);
+        if (da > 0) poly([[xa, Y(a[top])], [xc, yc], [xa, Y(a[bot])]], color, alpha);
+        else poly([[xc, yc], [xb, Y(b[top])], [xb, Y(b[bot])]], color, alpha);
+      }
+    }
+  }
+  function line(Y, key, color, lw, dash) {
+    g.strokeStyle = color; g.lineWidth = lw * PT; g.setLineDash(dash ? [5 * lw * PT, 2.5 * lw * PT] : []);
+    g.beginPath();
+    let s = false;
+    pts.forEach((p) => { if (isNaN(p[key])) return; const x = X(p.i), y = Y(p[key]); s ? g.lineTo(x, y) : g.moveTo(x, y); s = true; });
+    g.stroke(); g.setLineDash([]);
+  }
+  function marker(type, x, y, size, color, filled) {
+    const r = size / 2;
+    g.beginPath();
+    if (type === '^') { g.moveTo(x, y - r); g.lineTo(x + r, y + r * 0.8); g.lineTo(x - r, y + r * 0.8); g.closePath(); }
+    if (type === 'v') { g.moveTo(x - r, y - r * 0.8); g.lineTo(x + r, y - r * 0.8); g.lineTo(x, y + r); g.closePath(); }
+    if (type === 'D') { g.moveTo(x, y - r); g.lineTo(x + r * 0.75, y); g.lineTo(x, y + r); g.lineTo(x - r * 0.75, y); g.closePath(); }
+    if (type === 'x') { g.moveTo(x - r * 0.7, y - r * 0.7); g.lineTo(x + r * 0.7, y + r * 0.7); g.moveTo(x + r * 0.7, y - r * 0.7); g.lineTo(x - r * 0.7, y + r * 0.7); }
+    if (type === 'x') { g.strokeStyle = color; g.lineWidth = 2; g.stroke(); return; }
+    if (filled) { g.fillStyle = color; g.fill(); } else { g.strokeStyle = color; g.lineWidth = 1.4; g.stroke(); }
+  }
+  const msz = (s) => Math.sqrt(s) * PT;    // 試作の点の大きさ（面積）を直径に直す
+
+  // ---- 上段：値の範囲
+  const rngs = pts.map((p) => p.high - p.low).sort((a, b) => a - b);
+  const rng = rngs.length ? rngs[Math.floor(rngs.length / 2)] : 0;
+  const vals = [];
+  pts.forEach((p) => {
+    vals.push(p.high, p.low, p.hi5, p.lo5, p.hi20, p.lo20, p.poc);
+    const mU = has(p.U, '○'), mA = has(p.W, '○') || has(p.X, '○') || has(p.AA, '○');
+    if (mU || mA) vals.push(p.low - rng * 0.6);
+    if (has(p.V, '要注意')) vals.push(p.low - rng * 1.3);
+    if (has(p.F, '見送り')) vals.push(p.high + rng * 0.6);
+  });
+  const fin = vals.filter((v) => Number.isFinite(v));
+  let lo = Math.min(...fin), hi = Math.max(...fin);
+  if (!(hi > lo)) { lo -= 1; hi += 1; }
+  const m5 = (hi - lo) * 0.05; lo -= m5; hi += m5;
+
+  // ---- 目盛りの位置（最終日＋売買代金が多い日を中心に）
+  const ratioAt = new Map(pts.map((p) => [p.i, p.ma20 > 0 ? p.turnover / p.ma20 : 0]));
+  const spikes = [...ratioAt.entries()].filter(([, v]) => v >= 1.5).sort((a, b) => b[1] - a[1]).map(([i]) => i);
+  const ticks = [n - 1];
+  const spikeSet = new Set((ratioAt.get(n - 1) || 0) >= 1.5 ? [n - 1] : []);
+  const minGap = Math.max(2, Math.floor(n / 20));
+  for (const i of spikes) {
+    if (ticks.length >= 12) break;
+    if (ticks.every((t) => Math.abs(i - t) >= minGap)) { ticks.push(i); spikeSet.add(i); }
+  }
+  for (let i = 0; i < n; i += Math.max(1, Math.floor(n / 8))) if (ticks.every((t) => Math.abs(i - t) >= minGap + 1)) ticks.push(i);
+  ticks.sort((a, b) => a - b);
+
+  // ---- 上段
+  const M = frame('main', lo, hi, 8);
+  const vgrid = (key) => { const [t, b] = P[key]; g.strokeStyle = C.grid; g.lineWidth = 1; ticks.forEach((i) => { g.beginPath(); g.moveTo(X(i), t); g.lineTo(X(i), b); g.stroke(); g.beginPath(); g.moveTo(X(i), b); g.lineTo(X(i), b + 5); g.strokeStyle = C.sub; g.stroke(); g.strokeStyle = C.grid; }); };
+  vgrid('main');
+  clip('main');
+  band(M.Y, 'hi20', 'lo20', C.band20, C.a20);
+  band(M.Y, 'hi5', 'lo5', C.band5, C.a5);
+  line(M.Y, 'cl20', C.ema20, 1.6, true);
+  line(M.Y, 'cl5', C.ema5, 1.5, true);
+  fillWhere(M.Y, 'lo5', 'hi20', C.green, C.agap);
+  fillWhere(M.Y, 'lo20', 'hi5', C.red, C.agap);
+  const meanClose = pts.reduce((s, p) => s + p.close, 0) / Math.max(1, pts.length);
+  pts.forEach((p) => {
+    const x = X(p.i), color = p.close >= p.open ? C.up : C.dn;
+    g.strokeStyle = color; g.lineWidth = 1 * PT;
+    g.beginPath(); g.moveTo(x, M.Y(p.high)); g.lineTo(x, M.Y(p.low)); g.stroke();
+    const h = Math.max(Math.abs(p.close - p.open), meanClose * 0.0005);
+    const bot = Math.min(p.open, p.close);
+    g.fillStyle = color; g.fillRect(x - U * 0.31, M.Y(bot + h), U * 0.62, M.Y(bot) - M.Y(bot + h));
+  });
+  pts.forEach((p) => {
+    if (isNaN(p.poc)) return;
+    g.strokeStyle = C.poc; g.lineWidth = 2.6 * PT;
+    g.beginPath(); g.moveTo(X(p.i) - U * 0.42, M.Y(p.poc)); g.lineTo(X(p.i) + U * 0.42, M.Y(p.poc)); g.stroke();
+  });
+  pts.forEach((p) => {
+    const x = X(p.i), yl = M.Y(p.low - rng * 0.6);
+    const mU = has(p.U, '○');
+    if (mU) marker('^', x, yl, msz(90), C.u, true);
+    else if (has(p.W, '○') || has(p.X, '○') || has(p.AA, '○')) marker('^', x, yl, msz(60), C.aux, false);
+    if (has(p.V, '要注意')) marker('D', x, M.Y(p.low - rng * 1.3), msz(40), C.v, true);
+    if (has(p.F, '見送り')) marker('x', x, M.Y(p.high + rng * 0.6), msz(50), C.f);
+  });
+  g.restore();
+  spine('main');
+
+  // ---- 中段：売買代金
+  const vmax = Math.max(1e-9, ...pts.map((p) => (isNaN(p.turnover) ? 0 : p.turnover * 1.04)), ...pts.map((p) => (isNaN(p.ma20) ? 0 : p.ma20)));
+  const V = frame('vol', 0, vmax * 1.05, 4);
+  vgrid('vol');
+  clip('vol');
+  pts.forEach((p) => {
+    if (isNaN(p.turnover)) return;
+    g.fillStyle = p.inst > 0 ? C.vin : C.vout;
+    g.fillRect(X(p.i) - U * 0.31, V.Y(p.turnover), U * 0.62, V.Y(0) - V.Y(p.turnover));
+  });
+  line(V.Y, 'ma20', C.ma, 1.1, false);
+  pts.forEach((p) => { if ((ratioAt.get(p.i) || 0) >= 1.5) marker('v', X(p.i), V.Y(p.turnover * 1.04) - 4, msz(22), C.spike, true); });
+  g.restore();
+  spine('vol');
+  font(11); g.textBaseline = 'top'; g.textAlign = 'left'; g.fillStyle = C.sub;
+  g.fillText('青＝機関買い越し　薄色＝機関売り越し', PL + 8, V.t + 8);
+  g.textAlign = 'right'; g.fillStyle = C.spike;
+  g.fillText('▼・強調色の日付＝売買代金が20日平均の1.5倍以上の日', PR - 8, V.t + (V.b - V.t) * 0.2 + 6);
+  legendBox(PR - 8, V.t + 6, [['line', C.ma, '20日平均']], 'right');
+
+  // ---- 下段：ネット率
+  const nv = [0];
+  pts.forEach((p) => { if (!isNaN(p.inst)) nv.push(p.inst); if (!isNaN(p.ret)) nv.push(p.ret); });
+  let nlo = Math.min(...nv), nhi = Math.max(...nv);
+  if (!(nhi > nlo)) { nlo -= 1; nhi += 1; }
+  const nm = (nhi - nlo) * 0.05;
+  const N = frame('net', nlo - nm, nhi + nm, 5);
+  vgrid('net');
+  clip('net');
+  pts.forEach((p) => {
+    const x = X(p.i);
+    if (!isNaN(p.inst)) { g.fillStyle = C.inst; const y1 = N.Y(Math.max(0, p.inst)), y2 = N.Y(Math.min(0, p.inst)); g.fillRect(x - U * 0.4, y1, U * 0.4, y2 - y1); }
+    if (!isNaN(p.ret)) { g.fillStyle = C.ret; const y1 = N.Y(Math.max(0, p.ret)), y2 = N.Y(Math.min(0, p.ret)); g.fillRect(x, y1, U * 0.4, y2 - y1); }
+  });
+  g.strokeStyle = C.zero; g.lineWidth = 0.8 * PT; g.beginPath(); g.moveTo(PL, N.Y(0)); g.lineTo(PR, N.Y(0)); g.stroke();
+  g.restore();
+  spine('net');
+  legendBox(PL + 8, N.t + 6, [['patch', C.inst, '機関ネット率'], ['patch', C.ret, '個人ネット率']], 'left');
+
+  // ---- 日付の目盛り
+  font(13); g.textAlign = 'center'; g.textBaseline = 'top';
+  ticks.forEach((i) => {
+    const sp = spikeSet.has(i);
+    font(13, sp ? 700 : 400); g.fillStyle = sp ? C.spike : C.sub;
+    g.fillText(md(win[i]), X(i), P.net[1] + 9);
+  });
+
+  // ---- 縦軸の名前
+  font(13); g.fillStyle = C.sub; g.textAlign = 'center'; g.textBaseline = 'middle';
+  [['vol', '売買代金（億円）'], ['net', '買い−売り（pt）']].forEach(([k, t]) => {
+    g.save(); g.translate(22, (P[k][0] + P[k][1]) / 2); g.rotate(-Math.PI / 2); g.fillText(t, 0, 0); g.restore();
+  });
+
+  // ---- 表題と凡例
+  const last = pts.length ? pts[pts.length - 1] : null;
+  const state = last ? ({ 1: '緑', '-1': '赤', 0: 'なし' })[last.gap] : 'なし';
+  const warm = fullLen >= 60 ? '' : `　※記録${fullLen}日のため20EMAは参考値`;
+  const stale = last && last.date < win[n - 1] ? `　※この銘柄の最終データ ${md(last.date)}` : '';
+  font(18); g.fillStyle = C.fg; g.textAlign = 'center'; g.textBaseline = 'middle';
+  let title = `${stock.code} ${stock.name}　日足EMAバンド　${ymdSlash(win[0])}〜${ymdSlash(win[n - 1])}　最新の隙間：${state}${warm}${stale}`;
+  while (g.measureText(title).width > W - 40 && title.length > 10) title = title.slice(0, -2) + '…';
+  g.fillText(title, W / 2, 24);
+  legendRow(PL, 55, [
+    ['dash', C.ema20, '終値20EMA'], ['dash', C.ema5, '終値5EMA'], ['patch', C.green, '隙間：緑'], ['patch', C.red, '隙間：赤'],
+    ['poc', C.poc, '最大出来高価格帯'], ['^f', C.u, '新押し目（U）'], ['^o', C.aux, '補助（W・X・AA）'], ['D', C.v, '要注意（V）'], ['x', C.f, '見送り（F）'],
+  ]);
+  return cv;
+
+  function sample(kind, color, x, y) {
+    if (kind === 'line' || kind === 'dash' || kind === 'poc') {
+      g.strokeStyle = color; g.lineWidth = kind === 'poc' ? 2.6 * PT : 1.6 * PT;
+      g.setLineDash(kind === 'dash' ? [6, 3] : []);
+      g.beginPath(); g.moveTo(x, y); g.lineTo(x + 26, y); g.stroke(); g.setLineDash([]);
+    } else if (kind === 'patch') {
+      g.globalAlpha = color === C.green || color === C.red ? C.agap : 1; g.fillStyle = color; g.fillRect(x, y - 6, 26, 12); g.globalAlpha = 1;
+    } else if (kind === '^f') marker('^', x + 13, y, msz(90), color, true);
+    else if (kind === '^o') marker('^', x + 13, y, msz(60), color, false);
+    else if (kind === 'D') marker('D', x + 13, y, msz(40), color, true);
+    else if (kind === 'x') marker('x', x + 13, y, msz(50), color);
+  }
+  function legendRow(x, y, items) {
+    font(11); g.textAlign = 'left'; g.textBaseline = 'middle';
+    items.forEach(([k, c, t]) => { sample(k, c, x, y); g.fillStyle = C.fg; g.fillText(t, x + 32, y); x += 32 + g.measureText(t).width + 22; });
+  }
+  function legendBox(x, y, items, align) {
+    font(11);
+    const w = Math.max(...items.map(([, , t]) => g.measureText(t).width)) + 48, h = items.length * 18 + 8;
+    const x0 = align === 'right' ? x - w : x;
+    g.fillStyle = C.axleg; g.fillRect(x0, y, w, h); g.strokeStyle = '#888'; g.lineWidth = 0.8; g.strokeRect(x0, y, w, h);
+    items.forEach(([k, c, t], j) => {
+      const yy = y + 13 + j * 18;
+      sample(k, c, x0 + 8, yy);
+      font(11); g.fillStyle = C.fg; g.textAlign = 'left'; g.textBaseline = 'middle'; g.fillText(t, x0 + 40, yy);
+    });
+  }
+}
+
+/* ---------- 画面 ---------- */
+function setStatus(t, cls) { const s = $('status'); s.textContent = t; s.className = 'status' + (cls ? ' ' + cls : ''); }
+function el(tag, attrs, text) {
+  const e = document.createElement(tag);
+  if (attrs) for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function emptyBox(id, t) { const b = $(id); b.innerHTML = ''; b.appendChild(el('p', { class: 'empty' }, t)); }
+function getDays() {
+  const v = Math.round(num($('days').value));
+  return Number.isFinite(v) && v >= 10 ? Math.min(v, 500) : DEF_DAYS;
+}
+
+function build() {
+  if (!S.books.length || !S.list) return;
+  S.merged = mergeBooks(S.books);
+  const notices = [...S.merged.notices];
+  S.books.forEach((b) => {
+    if (!b.hasJudge) notices.push(`${b.name}：判定シートがないため、判定のマークは出しません`);
+    else if (b.judgeFilled === 0) notices.push(`${b.name}：判定シートに値がありません。Excelで開いて保存し直すと、判定のマークが出ます`);
+    if (b.mismatch > 0) notices.push(`${b.name}：判定シートの ${b.mismatch} 行が記録シートと日付・コードが合わないため、その行の判定のマークは出しません`);
+  });
+  const cal = S.merged.cal;
+  const days = getDays();
+  const winStart = cal[Math.max(0, cal.length - days)];
+  S.charts = [];
+  for (const t of S.list) {
+    const src = S.merged.byCode.get(t.code);
+    if (!src) { notices.push(`${t.code}：データがありません（作成しません）`); continue; }
+    const st = prepare(t.code, t.name, src, notices);
+    if (!st) { notices.push(`${t.code}：株価のある行がありません（作成しません）`); continue; }
+    const inWin = st.rows.filter((r) => r.date >= winStart);
+    if (!inWin.length) { notices.push(`${t.code}：表示する期間にデータがありません（最終データ ${ymdSlash(st.rows[st.rows.length - 1].date)}。作成しません）`); continue; }
+    const from = st.rows[0].date > winStart ? st.rows[0].date : winStart;
+    const expect = cal.filter((d) => d >= from).length;
+    const missing = expect - inWin.length;
+    if (missing >= MISSING_WARN) notices.push(`${t.code}：表示する期間に、データのない営業日が ${missing} 日あります`);
+    S.charts.push({ code: t.code, name: st.name, png: t.png, stock: st });
+  }
+  S.notices = notices;
+  S.idx = Math.min(S.idx, Math.max(0, S.charts.length - 1));
+  renderResult();
+  renderPreview();
+}
+
+function renderResult() {
+  const box = $('result'); box.innerHTML = '';
+  const cal = S.merged.cal;
+  const stats = el('div', { class: 'stats' });
+  [['最新データの日', ymdSlash(cal[cal.length - 1])], ['作成できる銘柄', `${S.charts.length} / ${S.list.length}`]].forEach(([a, b]) => {
+    const s = el('div', { class: 'stat' }); s.appendChild(el('p', { class: 'note' }, a)); s.appendChild(el('p', { class: 'v' }, b)); stats.appendChild(s);
+  });
+  box.appendChild(stats);
+  const tb = el('table');
+  const hr = el('tr'); ['読み込んだファイル', 'データの期間', '行数'].forEach((t) => hr.appendChild(el('th', null, t))); tb.appendChild(hr);
+  [...S.books].sort((a, b) => (a.first < b.first ? -1 : 1)).forEach((b) => {
+    const tr = el('tr');
+    tr.appendChild(el('td', null, b.name));
+    tr.appendChild(el('td', null, `${ymdSlash(b.first)}〜${ymdSlash(b.last)}`));
+    tr.appendChild(el('td', null, b.rows.length.toLocaleString()));
+    tb.appendChild(tr);
+  });
+  box.appendChild(tb);
+  if (S.notices.length) {
+    const nb = el('div', { class: 'notices' });
+    S.notices.forEach((t) => nb.appendChild(el('p', null, '⚠ ' + t)));
+    box.appendChild(nb);
+  } else {
+    box.appendChild(el('p', { class: 'note' }, 'お知らせはありません。'));
+  }
+}
+
+// プレビューの枠（画像・送りボタン・出力ボタン）は一度だけ作り、中身だけを差し替える
+// （期間を書き換えた直後にボタンを押しても、押した操作が消えないようにするため）
+let PV = null;
+function previewFrame() {
+  const box = $('preview');
+  if (PV && box.contains(PV.img)) return PV;
+  box.innerHTML = '';
+  PV = { img: el('div'), label: el('span'), act: el('div', { class: 'actions' }), pdf: el('button', null, 'PDFを作る'),
+    png: el('button', null, 'PNGをまとめて保存'), hint: el('p', { class: 'note' }, '②の出力で、PDFかPNGにチェックを入れると、ここにボタンが出ます。') };
+  const nav = el('div', { class: 'nav' });
+  const prev = el('button', { class: 'small', 'aria-label': '前の銘柄' }, '‹ 前');
+  const next = el('button', { class: 'small', 'aria-label': '次の銘柄' }, '次 ›');
+  prev.onclick = () => { S.idx = (S.idx - 1 + S.charts.length) % S.charts.length; renderPreview(); };
+  next.onclick = () => { S.idx = (S.idx + 1) % S.charts.length; renderPreview(); };
+  PV.pdf.onclick = () => run(makePdf);
+  PV.png.onclick = () => run(makePng);
+  nav.append(prev, PV.label, next);
+  PV.act.append(PV.pdf, PV.png, PV.hint);
+  box.append(PV.img, nav, PV.act);
+  return PV;
+}
+function renderPreview() {
+  if (!S.charts.length) { PV = null; emptyBox('preview', '作成できる銘柄がありません。'); return; }
+  const f = previewFrame();
+  const c = S.charts[S.idx];
+  f.img.replaceChildren(drawChart(c.stock, S.merged.cal, getDays()));
+  f.label.textContent = `${S.idx + 1} / ${S.charts.length}　${c.code} ${c.name}${c.png ? '（PNGも出力）' : ''}`;
+  f.pdf.style.display = $('outPdf').checked ? '' : 'none';
+  f.png.style.display = $('outPng').checked ? '' : 'none';
+  f.hint.style.display = $('outPdf').checked || $('outPng').checked ? 'none' : '';
+}
+
+async function run(fn) {
+  try { await fn(); } catch (e) { console.error(e); setStatus('出力できませんでした：' + e.message, 'err'); }
+}
+function download(blob, name) {
+  const a = el('a', { href: URL.createObjectURL(blob), download: name });
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+const latestTag = () => ymd8(S.merged.cal[S.merged.cal.length - 1]);
+
+async function makePdf() {
+  const doc = new window.jspdf.jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+  const days = getDays();
+  for (let k = 0; k < S.charts.length; k++) {
+    setStatus(`PDFを作っています（${k + 1} / ${S.charts.length}）…`);
+    await sleep();
+    const cv = drawChart(S.charts[k].stock, S.merged.cal, days);
+    if (k > 0) doc.addPage();
+    doc.setFillColor(58, 58, 58); doc.rect(0, 0, 297, 210, 'F');
+    doc.addImage(cv.toDataURL('image/jpeg', 0.92), 'JPEG', 5, 2.5, 287, 205);
+  }
+  const name = `EMAバンド_${latestTag()}.pdf`;
+  doc.save(name);
+  setStatus(`${name} を保存しました（${S.charts.length}銘柄）`, 'ok');
+}
+
+async function makePng() {
+  const list = S.charts.filter((c) => c.png);
+  if (!list.length) { setStatus('銘柄リストの「PNG出力」に○の銘柄がありません', 'err'); return; }
+  const zip = new JSZip();
+  const days = getDays();
+  for (let k = 0; k < list.length; k++) {
+    setStatus(`PNGを作っています（${k + 1} / ${list.length}）…`);
+    await sleep();
+    const cv = drawChart(list[k].stock, S.merged.cal, days);
+    const blob = await new Promise((r) => cv.toBlob(r, 'image/png'));
+    zip.file(`${list[k].code}_${latestTag()}.png`, blob);
+  }
+  const name = `EMAバンド_PNG_${latestTag()}.zip`;
+  download(await zip.generateAsync({ type: 'blob' }), name);
+  setStatus(`${name} を保存しました（${list.length}銘柄）`, 'ok');
+}
+
+function resetOut() { PV = null; S.merged = null; S.charts = []; S.notices = []; S.idx = 0; emptyBox('result', 'ファイルを選ぶと、ここに結果が出ます。'); emptyBox('preview', 'ファイルを選ぶと、ここに画像が出ます。'); }
+
+async function onBooks(files) {
+  if (!files.length) return;
+  resetOut();
+  S.books = [];
+  $('booksName').textContent = [...files].map((f) => f.name).join('、');
+  try {
+    for (let k = 0; k < files.length; k++) {
+      setStatus(`歩み値集計表を読み込んでいます（${k + 1} / ${files.length}）：${files[k].name}…`);
+      await sleep();
+      const t0 = performance.now();
+      S.books.push(await readBook(files[k]));
+      console.log(`${files[k].name} 読み込み ${Math.round(performance.now() - t0)} ms`);
+    }
+    setStatus(S.list ? '読み込みました。' : '読み込みました。続けて銘柄リストを選んでください。', 'ok');
+    build();
+  } catch (e) {
+    console.error(e); S.books = []; setStatus('読み込めませんでした：' + e.message, 'err');
+  }
+}
+async function onList(file) {
+  if (!file) return;
+  $('listName').textContent = file.name;
+  try {
+    S.list = parseList(await file.text());
+    setStatus(S.books.length ? `銘柄リストを読み込みました（${S.list.length}銘柄）。` : `銘柄リストを読み込みました（${S.list.length}銘柄）。続けて歩み値集計表を選んでください。`, 'ok');
+    build();
+  } catch (e) {
+    S.list = null; resetOut(); setStatus('銘柄リストを読み込めませんでした：' + e.message, 'err');
+  }
+}
+
+function init() {
+  $('ver').textContent = `EMAバンド画像作成 ${APP_VERSION}`;
+  const libs = [['XLSX', 'xlsx.full.min.js'], ['jspdf', 'jspdf.umd.min.js'], ['JSZip', 'jszip.min.js']].filter(([g]) => !window[g]).map(([, f]) => f);
+  if (libs.length) setStatus(`ema/lib に次のファイルが見つかりません：${libs.join('、')}`, 'err');
+  $('books').addEventListener('change', (e) => onBooks(e.target.files));
+  $('list').addEventListener('change', (e) => onList(e.target.files[0]));
+  $('days').addEventListener('change', () => { if (S.books.length && S.list) build(); });
+  $('outPdf').addEventListener('change', () => { if (S.charts.length) renderPreview(); });
+  $('outPng').addEventListener('change', () => { if (S.charts.length) renderPreview(); });
+  $('clear1').addEventListener('click', () => {
+    S.books = []; S.list = null;
+    $('books').value = ''; $('list').value = '';
+    $('booksName').textContent = '未選択'; $('listName').textContent = '未選択';
+    resetOut(); setStatus('①をクリアしました。');
+  });
+  $('clear2').addEventListener('click', () => {
+    $('days').value = DEF_DAYS; $('outPdf').checked = true; $('outPng').checked = true;
+    if (S.books.length && S.list) build();
+    setStatus('②を初期値に戻しました。');
+  });
+}
+init();

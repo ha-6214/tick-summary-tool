@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EMAバンド画像作成</title>
+<style>
+  :root { --bg:#f4f4f2; --card:#fff; --line:#d9d9d4; --text:#222; --sub:#666; --warn-bg:#fff4dc; --warn:#7a4b00; --ok:#1d7a3a; --err:#a32d2d; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:"Noto Sans JP","Hiragino Sans","Yu Gothic UI","Yu Gothic","Meiryo",sans-serif; font-size:15px; line-height:1.6; }
+  main { max-width:1100px; margin:0 auto; padding:20px 16px 60px; display:flex; flex-direction:column; gap:14px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px 20px; }
+  .head { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:10px; }
+  h1 { font-size:20px; font-weight:600; margin:0 0 4px; }
+  h2 { font-size:16px; font-weight:600; margin:0; }
+  .note { font-size:13px; color:var(--sub); margin:0; }
+  .row { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:6px 0; flex-wrap:wrap; }
+  .row > span:first-child { color:var(--sub); }
+  button, .filebtn { font:inherit; font-size:14px; padding:6px 14px; border:1px solid #999; border-radius:8px; background:#fff; color:var(--text); cursor:pointer; }
+  button:hover, .filebtn:hover { background:#f0f0ec; }
+  button.small { font-size:13px; padding:3px 12px; }
+  .filebtn input { display:none; }
+  .fname { font-size:13px; color:var(--sub); margin-left:8px; word-break:break-all; }
+  input[type=number] { font:inherit; width:80px; padding:4px 6px; border:1px solid #999; border-radius:6px; }
+  .stats { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; margin-bottom:10px; }
+  .stat { background:#f0f0ec; border-radius:8px; padding:8px 12px; }
+  .stat p { margin:0; }
+  .stat .v { font-size:20px; font-weight:600; }
+  table { border-collapse:collapse; width:100%; font-size:13px; margin-bottom:10px; }
+  th, td { border-bottom:1px solid var(--line); padding:4px 6px; text-align:left; }
+  .notices { background:var(--warn-bg); color:var(--warn); border-radius:8px; padding:8px 12px; font-size:13px; }
+  .notices p { margin:2px 0; }
+  .status { font-size:14px; margin:6px 0 0; min-height:1.6em; }
+  .status.err { color:var(--err); }
+  .status.ok { color:var(--ok); }
+  .empty { color:#999; font-size:14px; margin:0; }
+  #preview canvas { width:100%; height:auto; border-radius:6px; display:block; }
+  .nav { display:flex; align-items:center; gap:10px; margin:8px 0 12px; font-size:14px; flex-wrap:wrap; }
+  .actions { display:flex; gap:10px; flex-wrap:wrap; }
+  .ver { font-size:12px; color:#999; text-align:right; }
+</style>
+</head>
+<body>
+<main>
+  <div class="card">
+    <h1>EMAバンド画像作成</h1>
+    <p class="note">ファイルはこのパソコンのブラウザの中だけで処理し、どこにも送信しません。</p>
+  </div>
+
+  <section class="card">
+    <div class="head"><h2>① ファイルを選ぶ</h2><button class="small" id="clear1">クリア</button></div>
+    <div class="row"><span>歩み値集計表（xlsx・複数選択できます）</span>
+      <span><label class="filebtn">ファイルを選ぶ<input type="file" id="books" accept=".xlsx" multiple></label><span class="fname" id="booksName">未選択</span></span></div>
+    <div class="row"><span>銘柄リスト（md）</span>
+      <span><label class="filebtn">ファイルを選ぶ<input type="file" id="list" accept=".md,.txt"></label><span class="fname" id="listName">未選択</span></span></div>
+    <p class="status" id="status"></p>
+  </section>
+
+  <section class="card">
+    <div class="head"><h2>② 設定</h2><button class="small" id="clear2">クリア</button></div>
+    <div class="row"><span>表示する期間</span><span><input type="number" id="days" min="10" max="500" step="1" value="60"> 営業日</span></div>
+    <div class="row"><span>出力</span><span>
+      <label><input type="checkbox" id="outPdf" checked> PDF（全銘柄）</label>
+      &nbsp;&nbsp;<label><input type="checkbox" id="outPng" checked> PNG（PNG出力に○の銘柄）</label></span></div>
+    <p class="note">EMAは読み込んだ全期間で計算し、表示する期間だけを画像にします。</p>
+  </section>
+
+  <section class="card">
+    <div class="head"><h2>③ 読み込み結果</h2></div>
+    <div id="result"><p class="empty">ファイルを選ぶと、ここに結果が出ます。</p></div>
+  </section>
+
+  <section class="card">
+    <div class="head"><h2>④ プレビューと出力</h2></div>
+    <div id="preview"><p class="empty">ファイルを選ぶと、ここに画像が出ます。</p></div>
+  </section>
+
+  <p class="ver" id="ver"></p>
+</main>
+<script src="lib/xlsx.full.min.js"></script>
+<script src="lib/jspdf.umd.min.js"></script>
+<script src="lib/jszip.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
