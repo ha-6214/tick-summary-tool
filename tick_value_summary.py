@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-歩み値CSV 固定集計スクリプト v1.6（需給構造判定つき）
+歩み値CSV 固定集計スクリプト v1.16（需給構造判定つき・ザラバ価格帯つき）
 ──────────────────────────────────
 入力: 歩み値CSV（値段,株数,金額,時刻）
 出力: 集計結果テキスト（分析推論プロンプトへの入力用）
@@ -54,7 +54,12 @@ from collections import defaultdict
 # ============================================================
 # ルール版番号（出力・ファイル名の照合に使用）
 # ============================================================
-RULE_VERSION = "v1.15"
+RULE_VERSION = "v1.16"
+# v1.16（2026-12-09）：大引け（15:30:00）を除いた「ザラバの価格帯」を出力に足した。
+#   ザラバ最大出来高価格帯・出来高の7割が集まった範囲（下端・上端）・大引けの出来高の割合。
+#   判定・買いスコア・売りスコアの計算は v1.15 から変えていない
+#   （買い項目6・売り項目4は、今までどおり大引けを含む最大出来高価格帯で判定する）。
+ZARABA_VA_SHARE = 0.70   # 範囲に集める出来高の割合
 
 # ============================================================
 # 境界の定義（プロンプトの文言をそのまま数式にしたもの。変更しないこと）
@@ -573,6 +578,39 @@ def main():
     max_vol_price = max(price_volume, key=price_volume.get)
     max_vol_shares = price_volume[max_vol_price]
 
+    # 4-2. ザラバの価格帯（v1.16）
+    #   大引け（15:30:00）の約定を除き、値段ごとの株数を足す。寄り付き（9:00・12:30）は含める。
+    #   いちばん株数の多い値段を中心とし、上下で株数の多いほうへ1段ずつ広げて、
+    #   全体の ZARABA_VA_SHARE（70%）に届いた所の下端・上端を「7割範囲」とする。
+    #   上と下が同じ株数のときは上へ広げる。
+    zaraba_pv = defaultdict(int)
+    for r in rows:
+        if r['time'] != '15:30:00':
+            zaraba_pv[r['price']] += r['volume']
+    zaraba_total = sum(zaraba_pv.values())
+    if zaraba_total > 0:
+        zaraba_poc = max(zaraba_pv, key=zaraba_pv.get)
+        zaraba_poc_shares = zaraba_pv[zaraba_poc]
+        zp_prices = sorted(zaraba_pv)
+        zi = zp_prices.index(zaraba_poc)
+        z_lo = z_hi = zi
+        z_sum = zaraba_pv[zaraba_poc]
+        z_target = zaraba_total * ZARABA_VA_SHARE
+        while z_sum < z_target and (z_lo > 0 or z_hi < len(zp_prices) - 1):
+            up = zaraba_pv[zp_prices[z_hi + 1]] if z_hi < len(zp_prices) - 1 else -1
+            dn = zaraba_pv[zp_prices[z_lo - 1]] if z_lo > 0 else -1
+            if up >= dn:
+                z_hi += 1
+                z_sum += up
+            else:
+                z_lo -= 1
+                z_sum += dn
+        zaraba_va_low = zp_prices[z_lo]
+        zaraba_va_high = zp_prices[z_hi]
+    else:
+        zaraba_poc = zaraba_poc_shares = zaraba_va_low = zaraba_va_high = None
+    closing_share_pct = closing_volume / total_volume * 100 if total_volume > 0 else 0
+
     # 当日高値・安値（貼り付け行と価格帯情報で共用）
     day_high = max(r['price'] for r in rows)
     day_low = min(r['price'] for r in rows)
@@ -1041,6 +1079,19 @@ def main():
     output.append(f"年初来高値: {format_number(YEAR_HIGH)}円")
     output.append(f"年初来高値の90%: {zone_90:.0f}円")
     output.append(f"年初来高値の85%: {zone_85:.0f}円")
+
+    output.append("")
+    output.append("【ザラバ価格帯（大引けを除く）】")
+    if zaraba_poc is not None:
+        output.append(f"ザラバ最大出来高価格帯: {zaraba_poc}円（{format_number(zaraba_poc_shares)}株）")
+        output.append(f"7割範囲: {zaraba_va_low}円〜{zaraba_va_high}円")
+        pos_txt = ('範囲の上で引け' if closing_price > zaraba_va_high else
+                   '範囲の下で引け' if closing_price < zaraba_va_low else '範囲内で引け')
+        output.append(f"終値の位置: {pos_txt}（終値{closing_price}）")
+    else:
+        output.append("ザラバ最大出来高価格帯: なし（大引け以外の約定がない）")
+        output.append("7割範囲: なし")
+    output.append(f"大引け出来高の割合: {closing_share_pct:.1f}%")
 
     # ============================================================
     # 需給構造判定（分析プロンプトの回答形式にそろえる）
