@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-歩み値 一括集計 呼び出し係 v1.6
+歩み値 一括集計 呼び出し係 v1.7
 ──────────────────────────────────
 集計の計算そのものは一切持たない。原本 tick_value_summary.py を
 1銘柄ずつそのまま実行し、その出力を集めて表にするだけの係である。
@@ -25,7 +25,7 @@ import sys
 import zipfile
 from datetime import datetime, timezone, timedelta
 
-RUNNER_VERSION = "v1.6"
+RUNNER_VERSION = "v1.7"
 SCHEMA_VERSION = "1.0"
 
 # 集計ルールの互換の区分。判定に使う数値の意味が変わる改定のときだけ、
@@ -36,6 +36,8 @@ RULE_COMPAT = {
     # v1.15 で判定と買いスコアを見直したが、貼り付け15項目の中身は変えていない。
     # そのため前日データはv1.14のものをそのまま使える。
     "v1.15": "A",
+    # v1.16 はザラバの価格帯を出力に足しただけで、貼り付け15項目と判定は変えていない。
+    "v1.16": "A",
 }
 DEFAULT_COMPAT = "A"
 
@@ -445,6 +447,13 @@ def _parse_body(text):
         'price': _num(m.group(1)) if m else None,
         'shares': _num(m.group(2)) if m else None,
     }
+    # v1.7：原本 v1.16 のザラバの価格帯（大引けを除く）。古い原本では空欄になる
+    d['zaraba_band'] = {
+        'price': _pick(r'ザラバ最大出来高価格帯:\s*([\d,.]+)円', text),
+        'va_low': _pick(r'7割範囲:\s*([\d,.]+)円〜', text),
+        'va_high': _pick(r'7割範囲:\s*[\d,.]+円〜([\d,.]+)円', text),
+        'closing_share_pct': _pick(r'大引け出来高の割合:\s*([\d.]+)%', text),
+    }
 
     def _items(head, pat):
         out = []
@@ -642,6 +651,9 @@ _G3 = ['基本', '追加', '反証（減点）']
 # v1.6：原本がすでに計算している始値と出来高合計（株数）を、CSVの末尾に足す。
 # 集計ブック Ver4.16 の記録シート AD列（当日始値）・AE列（当日出来高）にそろえてある。
 _G4 = ['当日始値', '当日出来高']
+# v1.7：原本 v1.16 のザラバの価格帯を、さらに末尾に足す（35列）。
+# 集計ブック Ver4.17 の記録シート AF〜AI列にそろえてある。
+_G5 = ['ザラバ最大出来高価格帯', '7割範囲_下端', '7割範囲_上端', '大引け出来高割合']
 
 
 def _csv_text(codes):
@@ -651,11 +663,13 @@ def _csv_text(codes):
     w.writerow(['', '', ''] + ['①機関・個人の売買'] + [''] * (len(_G1) - 1)
                + [''] + ['②価格と執行'] + [''] * (len(_G2) - 1) + ['']
                + ['③買いスコアの内訳'] + [''] * (len(_G3) - 1)
-               + ['④始値と出来高'] + [''] * (len(_G4) - 1))
+               + ['④始値と出来高'] + [''] * (len(_G4) - 1)
+               + ['⑤ザラバ価格帯'] + [''] * (len(_G5) - 1))
     w.writerow(['日付', '銘柄コード', '銘柄名'] + ['①_' + c for c in _G1]
                + [''] + ['②_' + c for c in _G2] + ['状態']
                + ['③_' + c for c in _G3]
-               + ['④_' + c for c in _G4])
+               + ['④_' + c for c in _G4]
+               + ['⑤_' + c for c in _G5])
     for code in codes:
         r = _RESULTS.get(code)
         if not r:
@@ -664,7 +678,7 @@ def _csv_text(codes):
         if r.get('status') != '完了':
             w.writerow(head + [''] * 15 + [''] + [''] * 6
                        + ['エラー: ' + str(r.get('error', ''))] + [''] * len(_G3)
-                       + [''] * len(_G4))
+                       + [''] * len(_G4) + [''] * len(_G5))
             continue
         p1 = r.get('paste1') or [''] * 15
         p2 = r.get('paste2') or [''] * 6
@@ -674,7 +688,10 @@ def _csv_text(codes):
         bb = r.get('basic') or {}
         p4 = [bb.get(k) if bb.get(k) is not None else ''
               for k in ('opening_price', 'volume')]
-        w.writerow(head + list(p1) + [''] + list(p2) + ['完了'] + p3 + p4)
+        zb = r.get('zaraba_band') or {}
+        p5 = [zb.get(k) if zb.get(k) is not None else ''
+              for k in ('price', 'va_low', 'va_high', 'closing_share_pct')]
+        w.writerow(head + list(p1) + [''] + list(p2) + ['完了'] + p3 + p4 + p5)
     return buf.getvalue()
 
 
