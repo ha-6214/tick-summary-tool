@@ -6,9 +6,10 @@
  */
 'use strict';
 
-const APP_VERSION = 'v1.2';
+const APP_VERSION = 'v1.3';
 // v1.1：判定シートの値が空の行を「合わない行」と数えない
 // v1.2：記録が途中から始まる銘柄は横軸を最初の記録日から／中段の説明と凡例を枠の外へ／▼が切れないよう余白／PDFを小さく
+// v1.3：需給の帯（直近120件の売買代金を価格帯に割り振った帯と、右側の価格帯ごとの代金の欄）を追加。②で表示を切り替え
 const PDF_SCALE = 1.6;     // PDFに貼る画像：2240×1600（A4横で約200dpi）
 const PDF_QUALITY = 0.85;
 const DEF_DAYS = 60;
@@ -20,6 +21,7 @@ const REC_COLS = {
   date: '日付', code: 'コード', name: '銘柄名', open: '当日始値', close: '当日終値', high: '当日高値',
   low: '当日安値', poc: '最大出来高価格帯', total: '合計金額',
   ihb: '機関高_買い', imb: '機関中_買い', ihs: '機関高_売り', ims: '機関中_売り', rb: '個人_買い', rs: '個人_売り',
+  vaL: '7割範囲_下端', vaH: '7割範囲_上端',   // Ver4.17から。ない古いブックは安値〜高値に均等に割り振る
 };
 const REC_NEED = ['date', 'code', 'close', 'high', 'low', 'poc', 'total', 'ihb', 'imb', 'ihs', 'ims', 'rb', 'rs'];
 const JUD_COLS = {
@@ -131,6 +133,8 @@ async function readBook(file) {
       close: num(r[R.close]), high: num(r[R.high]), low: num(r[R.low]), poc: num(r[R.poc]),
       turnover: num(r[R.total]) / 1e8,
       inst: num(r[R.ihb]) + num(r[R.imb]) - num(r[R.ihs]) - num(r[R.ims]),
+      instAny: [R.ihb, R.imb, R.ihs, R.ims].some((c) => { const v = num(r[c]); return Number.isFinite(v) && v !== 0; }),
+      vaL: R.vaL >= 0 ? num(r[R.vaL]) : NaN, vaH: R.vaH >= 0 ? num(r[R.vaH]) : NaN,
       ret: num(r[R.rb]) - num(r[R.rs]),
       U: '', V: '', W: '', X: '', AA: '', F: '',
     };
@@ -156,7 +160,7 @@ async function readBook(file) {
   const dates = rows.map((x) => x.date).sort();
   return {
     name: file.name, rows, first: dates[0], last: dates[dates.length - 1],
-    hasJudge: !!hJ, judgeFilled, mismatch,
+    hasJudge: !!hJ, judgeFilled, mismatch, hasVA: R.vaL >= 0 && R.vaH >= 0,
   };
 }
 
@@ -238,7 +242,7 @@ function prepare(code, name, src, notices) {
   let rows = src.filter((r) => r.close > 0 && !isNaN(r.high) && !isNaN(r.low)).map((r) => ({ ...r }));
   if (!rows.length) return null;
   // 分割・併合：終値が前の記録の約1/k（または約k倍）なら、それより前の株価をkで割る（掛ける）
-  const P = ['open', 'close', 'high', 'low', 'poc'];
+  const P = ['open', 'close', 'high', 'low', 'poc', 'vaL', 'vaH'];
   for (let i = 1; i < rows.length; i++) {
     const r = rows[i].close / rows[i - 1].close;
     if (r >= 0.6 && r <= 1.7) continue;
@@ -264,7 +268,75 @@ function prepare(code, name, src, notices) {
     for (const k of Object.keys(out)) r[k] = out[k][i];
     r.gap = r.lo5 > r.hi20 ? 1 : r.hi5 < r.lo20 ? -1 : 0;
   });
-  return { code, name: name || rows[rows.length - 1].name, rows };
+  return { code, name: name || rows[rows.length - 1].name, rows, zones: calcZones(rows) };
+}
+
+/* ---------- 需給の帯（Python参照版 zones_ref.py v1.0 と同じ計算） ---------- */
+const Z = { period: 120, nbins: 60, k: 1.3, maxz: 4, minShare: 0.02, net: 3, vaShare: 0.7 };
+const ZWORD = { buy: '機関買い優勢', sell: '機関売り優勢', even: '拮抗' };
+const ZCOL = { buy: '#4da3ff', sell: '#ff3b52' };
+const ZEDGE = { buy: '#4da3ff', sell: '#ff3b52', even: '#cfcfcf' };
+const fmtNet = (v) => `${v >= 0 ? '+' : '−'}${Math.abs(v).toFixed(1)}pt`;
+function calcZones(rows) {
+  const p = rows.slice(-Z.period);
+  const out = { n: p.length, vaDays: 0, hasNet: p.some((r) => r.instAny), zones: [], shares: null, lo: NaN, hi: NaN };
+  if (!p.length) return out;
+  const lo = Math.min(...p.map((r) => r.low)), hi = Math.max(...p.map((r) => r.high));
+  out.lo = lo; out.hi = hi;
+  if (!(hi > lo)) return out;
+  const NB = Z.nbins;
+  const edges = Array.from({ length: NB + 1 }, (_, i) => lo + ((hi - lo) * i) / NB);
+  const amt = new Float64Array(NB), net = new Float64Array(NB);
+  const spread = (a, b, money, n) => {
+    if (b <= a) {
+      let i = 0;
+      while (i < NB && edges[i + 1] <= a) i++;      // a を含む区切り（右端は最後の区切り）
+      i = Math.min(NB - 1, i);
+      amt[i] += money; net[i] += money * n; return;
+    }
+    for (let i = 0; i < NB; i++) {
+      const ov = Math.min(edges[i + 1], b) - Math.max(edges[i], a);
+      if (ov > 0) { const m = (money * ov) / (b - a); amt[i] += m; net[i] += m * n; }
+    }
+  };
+  for (const r of p) {
+    const money = r.turnover;
+    if (!(money > 0)) continue;
+    const n = Number.isFinite(r.inst) ? r.inst : 0;
+    if (Number.isFinite(r.vaL) && Number.isFinite(r.vaH) && r.vaL > 0 && r.vaH >= r.vaL) {
+      out.vaDays++;
+      spread(r.vaL, r.vaH, money * Z.vaShare, n);
+      spread(r.low, r.high, money * (1 - Z.vaShare), n);
+    } else {
+      spread(r.low, r.high, money, n);
+    }
+  }
+  let total = 0;
+  for (let i = 0; i < NB; i++) total += amt[i];
+  if (!(total > 0)) return out;
+  const mean = total / NB;
+  const zs = [];
+  for (let i = 0; i < NB;) {
+    if (amt[i] > mean * Z.k) {
+      let j = i;
+      while (j + 1 < NB && amt[j + 1] > mean * Z.k) j++;
+      let a = 0, nn = 0;
+      for (let t = i; t <= j; t++) { a += amt[t]; nn += net[t]; }
+      nn /= a;
+      const kind = !out.hasNet ? 'even' : nn >= Z.net ? 'buy' : nn <= -Z.net ? 'sell' : 'even';
+      zs.push({ lo: edges[i], hi: edges[j + 1], share: a / total, net: nn, kind, b0: i, b1: j });
+      i = j + 1;
+    } else i++;
+  }
+  const close = p[p.length - 1].close;
+  out.zones = zs.filter((z) => z.share >= Z.minShare).sort((x, y) => y.share - x.share).slice(0, Z.maxz);
+  out.zones.forEach((z) => { z.pos = z.lo > close ? '上値' : z.hi < close ? '下値' : '現在値'; });
+  out.shares = Array.from(amt, (v) => v / total);
+  out.edges = edges;
+  return out;
+}
+function fmtPrice(v) {
+  return v < 1000 ? v.toLocaleString('ja-JP', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) : Math.round(v).toLocaleString('ja-JP');
 }
 
 /* ---------- 描画 ---------- */
@@ -284,8 +356,9 @@ function fmtTick(v) {
   return String(+v.toFixed(a >= 10 ? 1 : 2));
 }
 
-function drawChart(stock, cal, days, scale) {
-  const W = 1400, H = 1000, SC = scale || 2;
+function drawChart(stock, cal, days, scale, showZones) {
+  const ZN = showZones && stock.zones ? stock.zones : null;   // 需給の帯を描くときは、右に欄を足し、下に説明を足す
+  const W = ZN ? 1660 : 1400, H = ZN ? 1032 : 1000, SC = scale || 2;
   const cv = document.createElement('canvas');
   cv.width = W * SC; cv.height = H * SC;
   const g = cv.getContext('2d');
@@ -406,6 +479,18 @@ function drawChart(stock, cal, days, scale) {
   const vgrid = (key) => { const [t, b] = P[key]; g.strokeStyle = C.grid; g.lineWidth = 1; ticks.forEach((i) => { g.beginPath(); g.moveTo(X(i), t); g.lineTo(X(i), b); g.stroke(); g.beginPath(); g.moveTo(X(i), b); g.lineTo(X(i), b + 5); g.strokeStyle = C.sub; g.stroke(); g.strokeStyle = C.grid; }); };
   vgrid('main');
   clip('main');
+  const zIn = [], zOut = [];
+  if (ZN) {
+    ZN.zones.forEach((z, k) => ((z.hi < lo || z.lo > hi) ? zOut : zIn).push({ ...z, k }));
+    zIn.forEach((z) => {
+      const y1 = M.Y(Math.min(z.hi, hi)), y2 = M.Y(Math.max(z.lo, lo));
+      if (z.kind === 'even') { g.globalAlpha = 0.55; g.fillStyle = hatch(); g.fillRect(PL, y1, PR - PL, y2 - y1); g.globalAlpha = 1; }
+      else { g.globalAlpha = 0.18; g.fillStyle = ZCOL[z.kind]; g.fillRect(PL, y1, PR - PL, y2 - y1); g.globalAlpha = 1; }
+      g.globalAlpha = 0.8; g.strokeStyle = ZEDGE[z.kind]; g.lineWidth = 0.9 * PT;
+      [z.lo, z.hi].forEach((v) => { if (v >= lo && v <= hi) { g.beginPath(); g.moveTo(PL, M.Y(v)); g.lineTo(PR, M.Y(v)); g.stroke(); } });
+      g.globalAlpha = 1;
+    });
+  }
   band(M.Y, 'hi20', 'lo20', C.band20, C.a20);
   band(M.Y, 'hi5', 'lo5', C.band5, C.a5);
   line(M.Y, 'cl20', C.ema20, 1.6, true);
@@ -436,6 +521,7 @@ function drawChart(stock, cal, days, scale) {
   });
   g.restore();
   spine('main');
+  if (ZN) zonePanel();
 
   // ---- 中段：売買代金
   const vmax = Math.max(1e-9, ...pts.map((p) => (isNaN(p.turnover) ? 0 : p.turnover * 1.04)), ...pts.map((p) => (isNaN(p.ma20) ? 0 : p.ma20)));
@@ -500,7 +586,7 @@ function drawChart(stock, cal, days, scale) {
   // ---- 表題と凡例
   const last = pts.length ? pts[pts.length - 1] : null;
   const state = last ? ({ 1: '緑', '-1': '赤', 0: 'なし' })[last.gap] : 'なし';
-  const warm = fullLen >= 60 ? '' : `　※記録${fullLen}日のため20EMAは参考値`;
+  const warm = fullLen >= 60 ? '' : `　※記録${fullLen}日のため20EMA${ZN ? 'と帯' : ''}は参考値`;
   const stale = last && last.date < win[n - 1] ? `　※この銘柄の最終データ ${md(last.date)}` : '';
   font(18); g.fillStyle = C.fg; g.textAlign = 'center'; g.textBaseline = 'middle';
   let title = `${stock.code} ${stock.name}　日足EMAバンド　${ymdSlash(win[0])}〜${ymdSlash(win[n - 1])}　最新の隙間：${state}${warm}${stale}`;
@@ -509,8 +595,93 @@ function drawChart(stock, cal, days, scale) {
   legendRow(PL, 55, [
     ['dash', C.ema20, '終値20EMA'], ['dash', C.ema5, '終値5EMA'], ['patch', C.green, '隙間：緑'], ['patch', C.red, '隙間：赤'],
     ['poc', C.poc, '最大出来高価格帯'], ['^f', C.u, '新押し目（U）'], ['^o', C.aux, '補助（W・X・AA）'], ['D', C.v, '要注意（V）'], ['x', C.f, '見送り（F）'],
-  ]);
+  ].concat(ZN ? [['zbuy', ZCOL.buy, '帯：機関買い優勢'], ['zsell', ZCOL.sell, '帯：機関売り優勢'], ['zeven', '', '帯：拮抗']] : []), ZN ? 13 : 22);
+  if (ZN) {
+    font(11); g.textAlign = 'left'; g.textBaseline = 'middle';
+    if (zOut.length) {
+      g.fillStyle = C.spike;
+      g.fillText('範囲外の帯：' + zOut.map((z) => `${z.lo > hi ? '▲' : '▼'}${fmtPrice(z.lo)}〜${fmtPrice(z.hi)} ${ZWORD[z.kind]} ${fmtNet(z.net)} 代金${Math.round(z.share * 100)}%`).join('　'), 14, 1000);
+    }
+    g.fillStyle = '#bbbbbb';
+    let note = `需給の帯：直近${ZN.n}営業日（うち7割範囲のある日${ZN.vaDays}日）の売買代金を60の価格帯に割り振り、平均の1.3倍を超える価格帯をつなげた帯（最大4本・代金2%以上）。`
+      + '色は帯の中の機関ネット率（+3pt以上＝機関買い優勢／−3pt以下＝機関売り優勢／その間＝拮抗）';
+    if (!ZN.hasNet) note += '。この銘柄は機関の約定がないため、帯はすべて拮抗';
+    if (!ZN.zones.length) note += '。帯の基準に届く価格帯はありません';
+    g.fillText(note, 14, 1019);
+  }
   return cv;
+
+  // 右側の欄：価格帯ごとの代金の割合（横向きの棒）と帯のラベル。縦軸は上段とそろえる
+  function zonePanel() {
+    const [t, b] = P.main, x0 = PR + 40, x1 = W - 60;
+    g.fillStyle = C.ax; g.fillRect(x0, t, x1 - x0, b - t);
+    font(14); g.fillStyle = C.fg; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText('需給の帯', (x0 + x1) / 2, t - 12);
+    const sh = ZN.shares || [], ed = ZN.edges || [];
+    const smax = Math.max(1e-9, ...sh) * 100, xmax = smax * 2.35;
+    const XS = (v) => x0 + (v / xmax) * (x1 - x0);
+    // 縦軸の目盛り（右側）と横の目盛り
+    font(12); g.fillStyle = C.sub; g.textAlign = 'left'; g.textBaseline = 'middle';
+    niceTicks(lo, hi, 8).filter((v) => v >= lo && v <= hi).forEach((v) => {
+      const y = M.Y(v);
+      g.strokeStyle = C.grid; g.lineWidth = 1; g.beginPath(); g.moveTo(x0, y); g.lineTo(x1, y); g.stroke();
+      g.strokeStyle = C.sub; g.beginPath(); g.moveTo(x1, y); g.lineTo(x1 + 4, y); g.stroke();
+      g.fillText(fmtTick(v), x1 + 6, y);
+    });
+    g.textAlign = 'center'; g.textBaseline = 'top';
+    niceTicks(0, xmax, 4).filter((v) => v <= xmax).forEach((v) => {
+      const x = XS(v);
+      g.strokeStyle = C.grid; g.beginPath(); g.moveTo(x, t); g.lineTo(x, b); g.stroke();
+      g.fillStyle = C.sub; g.fillText(fmtTick(v), x, b + 4);
+    });
+    font(11); g.fillText('価格帯ごとの代金の割合（%）', (x0 + x1) / 2, b + 19);
+    g.save(); g.beginPath(); g.rect(x0, t, x1 - x0, b - t); g.clip();
+    const kindAt = new Array(sh.length).fill('');
+    ZN.zones.forEach((z) => { for (let i = z.b0; i <= z.b1; i++) kindAt[i] = z.kind; });
+    for (let i = 0; i < sh.length; i++) {
+      const bh = ed[i + 1] - ed[i], ya = M.Y(ed[i + 1] - bh * 0.06), yb = M.Y(ed[i] + bh * 0.06);
+      const w = XS(sh[i] * 100) - x0, k = kindAt[i];
+      if (k === 'even') { g.fillStyle = '#555555'; g.fillRect(x0, ya, w, yb - ya); g.fillStyle = hatch(); g.fillRect(x0, ya, w, yb - ya); }
+      else { g.globalAlpha = k ? 0.85 : 1; g.fillStyle = k ? ZCOL[k] : '#4a4a4a'; g.fillRect(x0, ya, w, yb - ya); g.globalAlpha = 1; }
+    }
+    const lastClose = stock.rows[stock.rows.length - 1].close;
+    if (lastClose >= lo && lastClose <= hi) {
+      g.strokeStyle = C.spike; g.lineWidth = 1; g.setLineDash([2, 3]);
+      g.beginPath(); g.moveTo(x0, M.Y(lastClose)); g.lineTo(x1, M.Y(lastClose)); g.stroke(); g.setLineDash([]);
+    }
+    g.restore();
+    g.strokeStyle = C.spine; g.lineWidth = 1; g.strokeRect(x0, t, x1 - x0, b - t);
+    // ラベル：帯の高さに置き、重なるときは少しずつずらす
+    const LH = 13, BH = LH * 3 + 8, GAP = BH + 4;
+    const items = zIn.map((z) => ({ z, y: (M.Y(Math.min(z.hi, hi)) + M.Y(Math.max(z.lo, lo))) / 2 })).sort((a, c) => a.y - c.y);
+    items.forEach((it, j) => { it.y = Math.max(it.y, t + BH / 2 + 2); if (j && it.y - items[j - 1].y < GAP) it.y = items[j - 1].y + GAP; });
+    const over = items.length ? items[items.length - 1].y - (b - BH / 2 - 2) : 0;
+    if (over > 0) items.forEach((it) => { it.y -= over; });
+    font(10.5);
+    items.forEach(({ z, y }) => {
+      const lines = [`${ZWORD[z.kind]} ${fmtNet(z.net)}`, `代金${Math.round(z.share * 100)}%｜${z.pos}`, `${fmtPrice(z.lo)}〜${fmtPrice(z.hi)}`];
+      const bw = Math.max(...lines.map((l) => g.measureText(l).width)) + 10;
+      const bx = x1 - 4 - bw, by = y - BH / 2;
+      g.globalAlpha = 0.8; g.fillStyle = '#000000'; g.fillRect(bx, by, bw, BH); g.globalAlpha = 1;
+      g.strokeStyle = ZEDGE[z.kind]; g.lineWidth = 1.2; g.strokeRect(bx, by, bw, BH);
+      g.fillStyle = C.fg; g.textAlign = 'right'; g.textBaseline = 'middle';
+      lines.forEach((l, j) => g.fillText(l, x1 - 9, by + 4 + LH / 2 + j * LH + 1));
+    });
+    if (zOut.length) {
+      font(10.5); g.fillStyle = C.spike; g.textAlign = 'right';
+      if (zOut.some((z) => z.lo > hi)) { g.textBaseline = 'top'; g.fillText('▲範囲外の帯あり（下に記載）', x1 - 4, t + 3); }
+      if (zOut.some((z) => z.hi < lo)) { g.textBaseline = 'bottom'; g.fillText('▼範囲外の帯あり（下に記載）', x1 - 4, b - 3); }
+    }
+  }
+  function hatch() {
+    if (!hatch.p) {
+      const pc = document.createElement('canvas'); pc.width = 8; pc.height = 8;
+      const q = pc.getContext('2d'); q.strokeStyle = ZEDGE.even; q.lineWidth = 1;
+      q.beginPath(); q.moveTo(0, 8); q.lineTo(8, 0); q.moveTo(-2, 2); q.lineTo(2, -2); q.moveTo(6, 10); q.lineTo(10, 6); q.stroke();
+      hatch.p = g.createPattern(pc, 'repeat');
+    }
+    return hatch.p;
+  }
 
   function sample(kind, color, x, y) {
     if (kind === 'line' || kind === 'dash' || kind === 'poc') {
@@ -519,14 +690,18 @@ function drawChart(stock, cal, days, scale) {
       g.beginPath(); g.moveTo(x, y); g.lineTo(x + 26, y); g.stroke(); g.setLineDash([]);
     } else if (kind === 'patch') {
       g.globalAlpha = color === C.green || color === C.red ? C.agap : 1; g.fillStyle = color; g.fillRect(x, y - 6, 26, 12); g.globalAlpha = 1;
+    } else if (kind === 'zbuy' || kind === 'zsell') {
+      g.globalAlpha = 0.45; g.fillStyle = color; g.fillRect(x, y - 6, 26, 12); g.globalAlpha = 1;
+    } else if (kind === 'zeven') {
+      g.fillStyle = hatch(); g.fillRect(x, y - 6, 26, 12); g.strokeStyle = ZEDGE.even; g.lineWidth = 1; g.strokeRect(x, y - 6, 26, 12);
     } else if (kind === '^f') marker('^', x + 13, y, msz(90), color, true);
     else if (kind === '^o') marker('^', x + 13, y, msz(60), color, false);
     else if (kind === 'D') marker('D', x + 13, y, msz(40), color, true);
     else if (kind === 'x') marker('x', x + 13, y, msz(50), color);
   }
-  function legendRow(x, y, items) {
+  function legendRow(x, y, items, gap) {
     font(11); g.textAlign = 'left'; g.textBaseline = 'middle';
-    items.forEach(([k, c, t]) => { sample(k, c, x, y); g.fillStyle = C.fg; g.fillText(t, x + 32, y); x += 32 + g.measureText(t).width + 22; });
+    items.forEach(([k, c, t]) => { sample(k, c, x, y); g.fillStyle = C.fg; g.fillText(t, x + 32, y); x += 32 + g.measureText(t).width + (gap || 22); });
   }
   function legendBox(x, y, items, align) {
     font(11);
@@ -550,6 +725,7 @@ function el(tag, attrs, text) {
   return e;
 }
 function emptyBox(id, t) { const b = $(id); b.innerHTML = ''; b.appendChild(el('p', { class: 'empty' }, t)); }
+function zonesOn() { const z = $('zones'); return !z || z.checked; }
 function getDays() {
   const v = Math.round(num($('days').value));
   return Number.isFinite(v) && v >= 10 ? Math.min(v, 500) : DEF_DAYS;
@@ -562,6 +738,7 @@ function build() {
   S.books.forEach((b) => {
     if (!b.hasJudge) notices.push(`${b.name}：判定シートがないため、判定のマークは出しません`);
     else if (b.judgeFilled === 0) notices.push(`${b.name}：判定シートに値がありません。Excelで開いて保存し直すと、判定のマークが出ます`);
+    if (zonesOn() && !b.hasVA) notices.push(`${b.name}：7割範囲の列がないため、このブックの日は、需給の帯の計算で安値〜高値に均等に割り振ります`);
     if (b.mismatch > 0) notices.push(`${b.name}：判定シートの ${b.mismatch} 行が記録シートと日付・コードが合わないため、その行の判定のマークは出しません`);
   });
   const cal = S.merged.cal;
@@ -639,7 +816,7 @@ function renderPreview() {
   if (!S.charts.length) { PV = null; emptyBox('preview', '作成できる銘柄がありません。'); return; }
   const f = previewFrame();
   const c = S.charts[S.idx];
-  f.img.replaceChildren(drawChart(c.stock, S.merged.cal, getDays()));
+  f.img.replaceChildren(drawChart(c.stock, S.merged.cal, getDays(), 2, zonesOn()));
   f.label.textContent = `${S.idx + 1} / ${S.charts.length}　${c.code} ${c.name}${c.png ? '（PNGも出力）' : ''}`;
   f.pdf.style.display = $('outPdf').checked ? '' : 'none';
   f.png.style.display = $('outPng').checked ? '' : 'none';
@@ -663,10 +840,12 @@ async function makePdf() {
     setStatus(`PDFを作っています（${k + 1} / ${S.charts.length}）…`);
     await sleep();
     // PDFは約200dpi（試作と同じ）・画質0.85で貼り、ファイルを小さくする。PNGは今までどおり2800×2000
-    const cv = drawChart(S.charts[k].stock, S.merged.cal, days, PDF_SCALE);
+    const cv = drawChart(S.charts[k].stock, S.merged.cal, days, PDF_SCALE, zonesOn());
     if (k > 0) doc.addPage();
     doc.setFillColor(58, 58, 58); doc.rect(0, 0, 297, 210, 'F');
-    doc.addImage(cv.toDataURL('image/jpeg', PDF_QUALITY), 'JPEG', 5, 2.5, 287, 205);
+    // 帯の欄で横に広がった画像も、縦横の比を保ってA4横に収める
+    const iw = Math.min(287, 205 * cv.width / cv.height), ih = iw * cv.height / cv.width;
+    doc.addImage(cv.toDataURL('image/jpeg', PDF_QUALITY), 'JPEG', (297 - iw) / 2, (210 - ih) / 2, iw, ih);
   }
   const name = `EMAバンド_${latestTag()}.pdf`;
   doc.save(name);
@@ -681,7 +860,7 @@ async function makePng() {
   for (let k = 0; k < list.length; k++) {
     setStatus(`PNGを作っています（${k + 1} / ${list.length}）…`);
     await sleep();
-    const cv = drawChart(list[k].stock, S.merged.cal, days);
+    const cv = drawChart(list[k].stock, S.merged.cal, days, 2, zonesOn());
     const blob = await new Promise((r) => cv.toBlob(r, 'image/png'));
     zip.file(`${list[k].code}_${latestTag()}.png`, blob);
   }
@@ -731,6 +910,7 @@ function init() {
   $('list').addEventListener('change', (e) => onList(e.target.files[0]));
   $('days').addEventListener('change', () => { if (S.books.length && S.list) build(); });
   $('outPdf').addEventListener('change', () => { if (S.charts.length) renderPreview(); });
+  $('zones').addEventListener('change', () => { if (S.books.length && S.list) build(); });
   $('outPng').addEventListener('change', () => { if (S.charts.length) renderPreview(); });
   $('clear1').addEventListener('click', () => {
     S.books = []; S.list = null;
@@ -739,7 +919,7 @@ function init() {
     resetOut(); setStatus('①をクリアしました。');
   });
   $('clear2').addEventListener('click', () => {
-    $('days').value = DEF_DAYS; $('outPdf').checked = true; $('outPng').checked = true;
+    $('days').value = DEF_DAYS; $('outPdf').checked = true; $('outPng').checked = true; $('zones').checked = true;
     if (S.books.length && S.list) build();
     setStatus('②を初期値に戻しました。');
   });
