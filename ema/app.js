@@ -6,9 +6,10 @@
  */
 'use strict';
 
-const APP_VERSION = 'v1.3';
+const APP_VERSION = 'v1.4';
 // v1.1：判定シートの値が空の行を「合わない行」と数えない
 // v1.2：記録が途中から始まる銘柄は横軸を最初の記録日から／中段の説明と凡例を枠の外へ／▼が切れないよう余白／PDFを小さく
+// v1.4：信用残CSV（なくてもよい）を読み、信用買い・売りの平均単価の線と、信用倍率・残高の増減を描く
 // v1.3：需給の帯（直近120件の売買代金を価格帯に割り振った帯と、右側の価格帯ごとの代金の欄）を追加。②で表示を切り替え
 const PDF_SCALE = 1.6;     // PDFに貼る画像：2240×1600（A4横で約200dpi）
 const PDF_QUALITY = 0.85;
@@ -42,6 +43,7 @@ const C = {
 const PT = 1.389;               // 試作の1ポイントを、この図の座標（1400×1000）に直す倍率
 
 const S = {
+  margin: null,     // 信用残CSV {code: Map(date→値)}
   books: [],        // 読み込んだブック {name, rows, first, last, judgeOk, mismatch}
   bookNames: '',
   list: null,       // [{code, name, png}]
@@ -243,6 +245,7 @@ function prepare(code, name, src, notices) {
   if (!rows.length) return null;
   // 分割・併合：終値が前の記録の約1/k（または約k倍）なら、それより前の株価をkで割る（掛ける）
   const P = ['open', 'close', 'high', 'low', 'poc', 'vaL', 'vaH'];
+  const splits = [];
   for (let i = 1; i < rows.length; i++) {
     const r = rows[i].close / rows[i - 1].close;
     if (r >= 0.6 && r <= 1.7) continue;
@@ -251,6 +254,7 @@ function prepare(code, name, src, notices) {
     const k = RATIOS.reduce((b, c) => (Math.abs(raw - c) / c < Math.abs(raw - b) / b ? c : b));
     if (Math.abs(raw - k) / k < 0.15) {
       for (let j = 0; j < i; j++) for (const p of P) if (!isNaN(rows[j][p])) rows[j][p] = split ? rows[j][p] / k : rows[j][p] * k;
+      splits.push({ date: rows[i].date, f: split ? 1 / k : k });   // この日より前の値に掛ける倍率
       notices.push(`${code}：${md(rows[i].date)}に終値が約${split ? '1/' + k : k + '倍'}。${split ? '分割' : '併合'}として補正しました`);
     } else {
       notices.push(`${code}：${md(rows[i].date)}の値動き（前の記録の${r.toFixed(2)}倍）が標準の比率に合いません。補正せず表示します`);
@@ -268,7 +272,48 @@ function prepare(code, name, src, notices) {
     for (const k of Object.keys(out)) r[k] = out[k][i];
     r.gap = r.lo5 > r.hi20 ? 1 : r.hi5 < r.lo20 ? -1 : 0;
   });
-  return { code, name: name || rows[rows.length - 1].name, rows, zones: calcZones(rows) };
+  return { code, name: name || rows[rows.length - 1].name, rows, zones: calcZones(rows), margin: calcMargin(code, splits) };
+}
+
+/* ---------- 信用需給（信用残CSV） ---------- */
+const MG = { minSell: 10000, back: 5 };    // 売りの平均は売残1万株以上の日だけ描く／増減は5回前の申込み日と比べる
+const MCOL = { buy: '#ff8fd0', sell: '#f2f2f2' };
+function parseMarginCsv(text) {
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/).filter((l) => l.trim());
+  const head = splitCsv(lines[0]);
+  const need = ['申込み日', 'コード', '売残_一般_株数', '売残_一般_金額', '売残_制度_株数', '売残_制度_金額', '買残_一般_株数', '買残_一般_金額', '買残_制度_株数', '買残_制度_金額'];
+  const ix = Object.fromEntries(need.map((k) => [k, head.indexOf(k)]));
+  const miss = need.filter((k) => ix[k] < 0);
+  if (miss.length) throw new Error(`信用残CSVに次の列がありません：${miss.join('、')}`);
+  const out = new Map();
+  for (const l of lines.slice(1)) {
+    const c = splitCsv(l), n = (k) => parseFloat(c[ix[k]] || '0') || 0;
+    const r = { date: c[ix['申込み日']], sS: n('売残_一般_株数') + n('売残_制度_株数'), sV: n('売残_一般_金額') + n('売残_制度_金額'),
+      bS: n('買残_一般_株数') + n('買残_制度_株数'), bV: n('買残_一般_金額') + n('買残_制度_金額') };
+    const code = c[ix['コード']];
+    if (!out.has(code)) out.set(code, new Map());
+    out.get(code).set(r.date, r);
+  }
+  return out;
+}
+function splitCsv(l) {
+  const out = []; let f = '', q = false;
+  for (let i = 0; i < l.length; i++) {
+    const ch = l[i];
+    if (q) { if (ch === '"') { if (l[i + 1] === '"') { f += '"'; i++; } else q = false; } else f += ch; }
+    else if (ch === '"') q = true; else if (ch === ',') { out.push(f); f = ''; } else f += ch;
+  }
+  out.push(f); return out;
+}
+function calcMargin(code, splits) {
+  const m = S.margin && S.margin.get(code);
+  if (!m) return null;
+  const days = [...m.values()].sort((a, b) => (a.date < b.date ? -1 : 1)).map((r) => {
+    let f = 1;
+    splits.forEach((s) => { if (r.date < s.date) f *= s.f; });      // 分割の前の日の単価は、株価と同じ倍率で直す
+    return { ...r, buyAvg: r.bS > 0 ? (r.bV / r.bS) * f : NaN, sellAvg: r.sS >= MG.minSell ? (r.sV / r.sS) * f : NaN };
+  });
+  return { days, byDate: new Map(days.map((d) => [d.date, d])) };
 }
 
 /* ---------- 需給の帯（Python参照版 zones_ref.py v1.0 と同じ計算） ---------- */
@@ -358,7 +403,8 @@ function fmtTick(v) {
 
 function drawChart(stock, cal, days, scale, showZones) {
   const ZN = showZones && stock.zones ? stock.zones : null;   // 需給の帯を描くときは、右に欄を足し、下に説明を足す
-  const W = ZN ? 1660 : 1400, H = ZN ? 1032 : 1000, SC = scale || 2;
+  const MGN = stock.margin && stock.margin.days.length ? stock.margin : null;   // 信用需給を描くときは、下に1行足す
+  const W = ZN ? 1660 : 1400, H = (ZN ? 1032 : 1000) + (MGN ? 20 : 0), SC = scale || 2;
   const cv = document.createElement('canvas');
   cv.width = W * SC; cv.height = H * SC;
   const g = cv.getContext('2d');
@@ -506,6 +552,28 @@ function drawChart(stock, cal, days, scale, showZones) {
     const bot = Math.min(p.open, p.close);
     g.fillStyle = color; g.fillRect(x - U * 0.31, M.Y(bot + h), U * 0.62, M.Y(bot) - M.Y(bot + h));
   });
+  // 信用買い・売りの平均単価（申込み日ごと）。表示の範囲を外れた分は描かず、下の行で知らせる
+  const mgOut = [];
+  if (MGN) {
+    for (const [key, col] of [['buyAvg', MCOL.buy], ['sellAvg', MCOL.sell]]) {
+      const xy = pts.map((p) => { const d = MGN.byDate.get(p.date); return d && Number.isFinite(d[key]) ? [X(p.i), d[key]] : null; });
+      g.strokeStyle = col; g.lineWidth = 1.6 * PT; g.setLineDash(key === 'buyAvg' ? [2, 3] : [6, 3, 1.5, 3]);
+      g.beginPath(); let on = false;
+      // 信用残CSVに抜けている日は、前後の日を線でつなぐ
+      xy.forEach((q) => { if (!q) return; const y = M.Y(q[1]); on ? g.lineTo(q[0], y) : g.moveTo(q[0], y); on = true; });
+      g.stroke(); g.setLineDash([]);
+      const lastQ = [...xy].reverse().find(Boolean);
+      if (lastQ) {
+        if (lastQ[1] > hi || lastQ[1] < lo) mgOut.push(`${key === 'buyAvg' ? '信用買い' : '信用売り'}の平均は表示範囲の${lastQ[1] > hi ? '上' : '下'}`);
+        else {
+          font(11, 700); const t = key === 'buyAvg' ? '信用買い平均' : '信用売り平均', tw = g.measureText(t).width;
+          const ty = M.Y(lastQ[1]);
+          g.globalAlpha = 0.75; g.fillStyle = '#000000'; g.fillRect(PR - tw - 10, ty - 8, tw + 8, 16); g.globalAlpha = 1;
+          g.fillStyle = col; g.textAlign = 'right'; g.textBaseline = 'middle'; g.fillText(t, PR - 6, ty);
+        }
+      }
+    }
+  }
   pts.forEach((p) => {
     if (isNaN(p.poc)) return;
     g.strokeStyle = C.poc; g.lineWidth = 2.6 * PT;
@@ -596,18 +664,35 @@ function drawChart(stock, cal, days, scale, showZones) {
     ['dash', C.ema20, '終値20EMA'], ['dash', C.ema5, '終値5EMA'], ['patch', C.green, '隙間：緑'], ['patch', C.red, '隙間：赤'],
     ['poc', C.poc, '最大出来高価格帯'], ['^f', C.u, '新押し目（U）'], ['^o', C.aux, '補助（W・X・AA）'], ['D', C.v, '要注意（V）'], ['x', C.f, '見送り（F）'],
   ].concat(ZN ? [['zbuy', ZCOL.buy, '帯：機関買い優勢'], ['zsell', ZCOL.sell, '帯：機関売り優勢'], ['zeven', '', '帯：拮抗']] : []), ZN ? 13 : 22);
+  if (MGN) {
+    const L = MGN.days[MGN.days.length - 1], P0 = MGN.days[Math.max(0, MGN.days.length - 1 - MG.back)];
+    const lastClose = stock.rows[stock.rows.length - 1].close;
+    const pct = (a, b) => (b > 0 ? `${a >= b ? '+' : '−'}${Math.abs((a / b - 1) * 100).toFixed(1)}%` : '―');
+    const y = 1000;
+    let x = 14;
+    font(11); g.textBaseline = 'middle'; g.textAlign = 'left';
+    const seg = (t, c) => { g.fillStyle = c; g.fillText(t, x, y); x += g.measureText(t).width; };
+    const dash = (c, pat) => { g.strokeStyle = c; g.lineWidth = 1.6 * PT; g.setLineDash(pat); g.beginPath(); g.moveTo(x, y); g.lineTo(x + 22, y); g.stroke(); g.setLineDash([]); x += 26; };
+    seg(`信用需給（${md(L.date)}申込み）：`, '#dddddd');
+    dash(MCOL.buy, [2, 3]);
+    seg(Number.isFinite(L.buyAvg) ? `信用買い平均 ${fmtPrice(L.buyAvg)}円（終値は平均より${pct(lastClose, L.buyAvg)}）　` : '信用買い平均 ―　', MCOL.buy);
+    dash(MCOL.sell, [6, 3, 1.5, 3]);
+    seg(Number.isFinite(L.sellAvg) ? `信用売り平均 ${fmtPrice(L.sellAvg)}円　` : `信用売り平均 ―（売残${MG.minSell.toLocaleString()}株未満）　`, MCOL.sell);
+    seg(`信用倍率 ${L.sS > 0 ? (L.bS / L.sS).toFixed(2) + '倍' : '―'}　${MG.back}回前（${md(P0.date)}）からの増減：買残 ${pct(L.bS, P0.bS)}・売残 ${pct(L.sS, P0.sS)}`, '#dddddd');
+    if (mgOut.length) seg('　※' + mgOut.join('・'), C.spike);
+  }
   if (ZN) {
     font(11); g.textAlign = 'left'; g.textBaseline = 'middle';
     if (zOut.length) {
       g.fillStyle = C.spike;
-      g.fillText('範囲外の帯：' + zOut.map((z) => `${z.lo > hi ? '▲' : '▼'}${fmtPrice(z.lo)}〜${fmtPrice(z.hi)} ${ZWORD[z.kind]} ${fmtNet(z.net)} 代金${Math.round(z.share * 100)}%`).join('　'), 14, 1000);
+      g.fillText('範囲外の帯：' + zOut.map((z) => `${z.lo > hi ? '▲' : '▼'}${fmtPrice(z.lo)}〜${fmtPrice(z.hi)} ${ZWORD[z.kind]} ${fmtNet(z.net)} 代金${Math.round(z.share * 100)}%`).join('　'), 14, 1000 + (MGN ? 20 : 0));
     }
     g.fillStyle = '#bbbbbb';
     let note = `需給の帯：直近${ZN.n}営業日（うち7割範囲のある日${ZN.vaDays}日）の売買代金を60の価格帯に割り振り、平均の1.3倍を超える価格帯をつなげた帯（最大4本・代金2%以上）。`
       + '色は帯の中の機関ネット率（+3pt以上＝機関買い優勢／−3pt以下＝機関売り優勢／その間＝拮抗）';
     if (!ZN.hasNet) note += '。この銘柄は機関の約定がないため、帯はすべて拮抗';
     if (!ZN.zones.length) note += '。帯の基準に届く価格帯はありません';
-    g.fillText(note, 14, 1019);
+    g.fillText(note, 14, 1019 + (MGN ? 20 : 0));
   }
   return cv;
 
@@ -742,9 +827,15 @@ function build() {
     if (b.mismatch > 0) notices.push(`${b.name}：判定シートの ${b.mismatch} 行が記録シートと日付・コードが合わないため、その行の判定のマークは出しません`);
   });
   const cal = S.merged.cal;
+  if (S.margin) {
+    let mlast = '';
+    for (const mp of S.margin.values()) for (const d of mp.keys()) if (d > mlast) mlast = d;
+    if (mlast && mlast < cal[cal.length - 1]) notices.push(`信用残CSVの最新の申込み日は ${ymdSlash(mlast)} で、歩み値集計表の最新データの日（${ymdSlash(cal[cal.length - 1])}）より前です`);
+  }
   const days = getDays();
   const winStart = cal[Math.max(0, cal.length - days)];
   S.charts = [];
+  const noMargin = [];
   for (const t of S.list) {
     const src = S.merged.byCode.get(t.code);
     if (!src) { notices.push(`${t.code}：データがありません（作成しません）`); continue; }
@@ -756,8 +847,10 @@ function build() {
     const expect = cal.filter((d) => d >= from).length;
     const missing = expect - inWin.length;
     if (missing >= MISSING_WARN) notices.push(`${t.code}：表示する期間に、データのない営業日が ${missing} 日あります`);
+    if (S.margin && !st.margin) noMargin.push(t.code);
     S.charts.push({ code: t.code, name: st.name, png: t.png, stock: st });
   }
+  if (noMargin.length) notices.push(`信用残CSVに次の銘柄がないため、信用需給は描きません：${noMargin.join('、')}`);
   S.notices = notices;
   S.idx = Math.min(S.idx, Math.max(0, S.charts.length - 1));
   renderResult();
@@ -890,6 +983,22 @@ async function onBooks(files) {
     console.error(e); S.books = []; setStatus('読み込めませんでした：' + e.message, 'err');
   }
 }
+async function onMargin(files) {
+  if (!files.length) return;
+  $('marginName').textContent = [...files].map((f) => f.name).join('、');
+  try {
+    const all = new Map();
+    for (const f of files) {
+      const m = parseMarginCsv(await f.text());
+      for (const [code, mp] of m) { if (!all.has(code)) all.set(code, new Map()); for (const [d, r] of mp) all.get(code).set(d, r); }
+    }
+    S.margin = all;
+    setStatus(`信用残CSVを読み込みました（${all.size.toLocaleString()}銘柄）。`, 'ok');
+    if (S.books.length && S.list) build();
+  } catch (e) {
+    console.error(e); S.margin = null; setStatus('信用残CSVを読み込めませんでした：' + e.message, 'err');
+  }
+}
 async function onList(file) {
   if (!file) return;
   $('listName').textContent = file.name;
@@ -908,14 +1017,15 @@ function init() {
   if (libs.length) setStatus(`ema/lib に次のファイルが見つかりません：${libs.join('、')}`, 'err');
   $('books').addEventListener('change', (e) => onBooks(e.target.files));
   $('list').addEventListener('change', (e) => onList(e.target.files[0]));
+  $('margin').addEventListener('change', (e) => onMargin(e.target.files));
   $('days').addEventListener('change', () => { if (S.books.length && S.list) build(); });
   $('outPdf').addEventListener('change', () => { if (S.charts.length) renderPreview(); });
   $('zones').addEventListener('change', () => { if (S.books.length && S.list) build(); });
   $('outPng').addEventListener('change', () => { if (S.charts.length) renderPreview(); });
   $('clear1').addEventListener('click', () => {
-    S.books = []; S.list = null;
-    $('books').value = ''; $('list').value = '';
-    $('booksName').textContent = '未選択'; $('listName').textContent = '未選択';
+    S.books = []; S.list = null; S.margin = null;
+    $('books').value = ''; $('list').value = ''; $('margin').value = '';
+    $('booksName').textContent = '未選択'; $('listName').textContent = '未選択'; $('marginName').textContent = '未選択';
     resetOut(); setStatus('①をクリアしました。');
   });
   $('clear2').addEventListener('click', () => {
