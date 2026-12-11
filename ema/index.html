@@ -53,6 +53,8 @@
       <span><label class="filebtn">ファイルを選ぶ<input type="file" id="books" accept=".xlsx" multiple></label><span class="fname" id="booksName">未選択</span></span></div>
     <div class="row"><span>銘柄リスト（md）</span>
       <span><label class="filebtn">ファイルを選ぶ<input type="file" id="list" accept=".md,.txt"></label><span class="fname" id="listName">未選択</span></span></div>
+    <div class="row"><span>信用残CSV（なくてもよい・複数選択できます）</span>
+      <span><label class="filebtn">ファイルを選ぶ<input type="file" id="margin" accept=".csv" multiple></label><span class="fname" id="marginName">未選択</span></span></div>
     <p class="status" id="status"></p>
   </section>
 
@@ -63,7 +65,7 @@
     <div class="row"><span>出力</span><span>
       <label><input type="checkbox" id="outPdf" checked> PDF（全銘柄）</label>
       &nbsp;&nbsp;<label><input type="checkbox" id="outPng" checked> PNG（PNG出力に○の銘柄）</label></span></div>
-    <p class="note">EMAは読み込んだ全期間で計算し、表示する期間だけを画像にします。需給の帯は、銘柄ごとに直近120営業日の記録で計算します。</p>
+    <p class="note">EMAは読み込んだ全期間で計算し、表示する期間だけを画像にします。需給の帯は、銘柄ごとに直近120営業日の記録で計算します。信用残CSVを選ぶと、信用買い・売りの平均単価の線と、信用倍率・残高の増減も描きます。</p>
   </section>
 
   <section class="card">
