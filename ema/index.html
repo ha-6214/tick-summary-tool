@@ -59,10 +59,11 @@
   <section class="card">
     <div class="head"><h2>② 設定</h2><button class="small" id="clear2">クリア</button></div>
     <div class="row"><span>表示する期間</span><span><input type="number" id="days" min="10" max="500" step="1" value="60"> 営業日</span></div>
+    <div class="row"><span>需給の帯</span><span><label><input type="checkbox" id="zones" checked> 表示する（右側に価格帯ごとの代金の欄を足します）</label></span></div>
     <div class="row"><span>出力</span><span>
       <label><input type="checkbox" id="outPdf" checked> PDF（全銘柄）</label>
       &nbsp;&nbsp;<label><input type="checkbox" id="outPng" checked> PNG（PNG出力に○の銘柄）</label></span></div>
-    <p class="note">EMAは読み込んだ全期間で計算し、表示する期間だけを画像にします。</p>
+    <p class="note">EMAは読み込んだ全期間で計算し、表示する期間だけを画像にします。需給の帯は、銘柄ごとに直近120営業日の記録で計算します。</p>
   </section>
 
   <section class="card">
