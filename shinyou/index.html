@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>信用残の取り込み</title>
+<style>
+  :root { --bg:#f4f4f2; --card:#fff; --line:#d9d9d4; --text:#222; --sub:#666; --warn-bg:#fff4dc; --warn:#7a4b00; --ok:#1d7a3a; --err:#a32d2d; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:"Noto Sans JP","Hiragino Sans","Yu Gothic UI","Yu Gothic","Meiryo",sans-serif; font-size:15px; line-height:1.6; }
+  main { max-width:1100px; margin:0 auto; padding:20px 16px 60px; display:flex; flex-direction:column; gap:14px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px 20px; }
+  .head { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:10px; }
+  h1 { font-size:20px; font-weight:600; margin:0 0 4px; }
+  h2 { font-size:16px; font-weight:600; margin:0; }
+  .note { font-size:13px; color:var(--sub); margin:0; }
+  .vers { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; margin-top:10px; font-size:13px; }
+  .vers div { background:#f0f0ec; border-radius:8px; padding:5px 10px; }
+  .vers span:first-child { color:var(--sub); margin-right:6px; }
+  .vers span:last-child { font-weight:600; }
+  .row { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:6px 0; flex-wrap:wrap; }
+  .row > span:first-child { color:var(--sub); }
+  button, .filebtn { font:inherit; font-size:14px; padding:6px 14px; border:1px solid #999; border-radius:8px; background:#fff; color:var(--text); cursor:pointer; }
+  button:hover, .filebtn:hover { background:#f0f0ec; }
+  button.small { font-size:13px; padding:3px 12px; }
+  .filebtn input { display:none; }
+  .fname { font-size:13px; color:var(--sub); margin-left:8px; word-break:break-all; }
+  .stats { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; margin-bottom:10px; }
+  .stat { background:#f0f0ec; border-radius:8px; padding:8px 12px; }
+  .stat p { margin:0; }
+  .stat .v { font-size:18px; font-weight:600; }
+  table { border-collapse:collapse; width:100%; font-size:13px; margin:10px 0; }
+  th, td { border-bottom:1px solid var(--line); padding:4px 6px; text-align:left; vertical-align:top; }
+  td.ng { color:var(--err); font-weight:600; }
+  .notices { background:var(--warn-bg); color:var(--warn); border-radius:8px; padding:8px 12px; font-size:13px; margin-top:10px; }
+  .notices p { margin:2px 0; }
+  .status { font-size:14px; margin:6px 0 0; min-height:1.6em; }
+  .status.err { color:var(--err); }
+  .status.ok { color:var(--ok); }
+  .empty { color:#999; font-size:14px; margin:0; }
+  .outrow { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:8px 0; border-bottom:1px solid var(--line); }
+  .outrow:last-child { border-bottom:none; }
+</style>
+</head>
+<body>
+<main>
+  <div class="card">
+    <h1>信用残の取り込み</h1>
+    <p class="note">ファイルはこのパソコンのブラウザの中だけで処理し、どこにも送信しません。</p>
+    <div class="vers">
+      <div><span>画面</span><span id="vApp"></span></div>
+      <div><span>PDFを読む部品</span><span id="vPdf"></span></div>
+      <div><span>CSVの形</span><span id="vCsv"></span></div>
+      <div><span>銘柄マスタ</span><span id="vMaster"></span></div>
+    </div>
+  </div>
+
+  <section class="card">
+    <div class="head"><h2>① ファイルを選ぶ</h2><button class="small" id="clear1">クリア</button></div>
+    <div class="row"><span>信用残のPDF（必須・複数選択できます）</span>
+      <span><label class="filebtn">ファイルを選ぶ<input type="file" id="pdfs" accept=".pdf" multiple></label><span class="fname" id="pdfName">未選択</span></span></div>
+    <div class="row"><span>これまでの信用残CSV（なくてもよい・複数選択できます）</span>
+      <span><label class="filebtn">ファイルを選ぶ<input type="file" id="csvs" accept=".csv" multiple></label><span class="fname" id="csvName">未選択</span></span></div>
+    <div class="row"><span>銘柄マスタ（なくてもよい）</span>
+      <span><label class="filebtn">ファイルを選ぶ<input type="file" id="master" accept=".md,.txt"></label><span class="fname" id="masterName">未選択</span></span></div>
+    <p class="status" id="status"></p>
+  </section>
+
+  <section class="card">
+    <div class="head"><h2>② 読み込み結果</h2></div>
+    <div id="result"><p class="empty">PDFを選ぶと、ここに結果が出ます。</p></div>
+  </section>
+
+  <section class="card">
+    <div class="head"><h2>③ 書き出し</h2></div>
+    <div id="output"><p class="empty">PDFを選ぶと、ここに保存のボタンが出ます。</p></div>
+    <p class="note" style="margin-top:8px">CSVは申込み日の月ごとのファイルです（2026年10〜12月は「信用残_202610-202612.csv」の1つ）。同じ申込み日を取り込み直すと、その日の行を入れ替えます。</p>
+  </section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
