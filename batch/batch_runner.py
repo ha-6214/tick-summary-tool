@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-歩み値 一括集計 呼び出し係 v1.7
+歩み値 一括集計 呼び出し係 v1.8
 ──────────────────────────────────
 集計の計算そのものは一切持たない。原本 tick_value_summary.py を
 1銘柄ずつそのまま実行し、その出力を集めて表にするだけの係である。
@@ -10,10 +10,12 @@
 
   load_engine(原本のテキスト)          … 原本を読み込む
   load_master(銘柄マスタMDのテキスト)   … 銘柄マスタを読み込む
-  load_prev([{name, text}, ...])       … 前日データ（JSON/MD）を読み込む
+  load_kiroku(記録ファイルの行のJSON)   … v1.8：記録ファイル（xlsx）の中身を読み込む
+                                          前日の値・確かめ用の大口の基準・判定ファイルの元になる
+  load_prev([{name, text}, ...])       … 前日データ（JSON/MD）を読み込む（記録ファイルがないときの予備）
   check([CSVファイル名, ...])          … 事前検証だけを行う
   run_one(CSVファイル名, CSVのテキスト) … 1銘柄を集計する
-  finalize()                           … CSV・JSON・MD一式を作る
+  finalize()                           … 記録用CSV・判定ファイル（xlsx）・JSON・MD一式を作る
 
 原本には手を入れない。ルールの改定は原本だけを直す。
 """
@@ -25,7 +27,7 @@ import sys
 import zipfile
 from datetime import datetime, timezone, timedelta
 
-RUNNER_VERSION = "v1.7"
+RUNNER_VERSION = "v1.8"
 SCHEMA_VERSION = "1.0"
 
 # 集計ルールの互換の区分。判定に使う数値の意味が変わる改定のときだけ、
@@ -38,6 +40,8 @@ RULE_COMPAT = {
     "v1.15": "A",
     # v1.16 はザラバの価格帯を出力に足しただけで、貼り付け15項目と判定は変えていない。
     "v1.16": "A",
+    # v1.17 は新しい分類を「３．貼り付け用」として足しただけで、貼り付け15項目・6項目と判定は変えていない。
+    "v1.17": "A",
 }
 DEFAULT_COMPAT = "A"
 
@@ -49,6 +53,8 @@ _MASTER_VERSION = ""
 _PREV = {}            # code -> dict(date, row15, rule_version, compat, source)
 _RESULTS = {}         # code -> dict
 _TODAY = ""
+_KIROKU = []          # v1.8：記録ファイルの行（列名→値）
+_KIROKU_INFO = {}
 
 
 # ============================================================
@@ -80,6 +86,7 @@ def _norm_date(s):
 
 
 def _compat_of(rule_version):
+    rule_version = str(rule_version or '').rstrip('+')
     return RULE_COMPAT.get(str(rule_version).strip(), DEFAULT_COMPAT)
 
 
@@ -280,6 +287,95 @@ def load_prev(files):
             "unreadable": bad, "no_close": no_close}
 
 
+# ============================================================
+# v1.8：記録ファイルの読み込み
+# ============================================================
+def load_kiroku(rows_json, file_name=''):
+    """rows_json：記録シートの中身（行の並び。各行はセルの値の並び）をJSONにしたもの。
+    画面が SheetJS で xlsx を読み、そのまま渡す。見出しの行（「日付」「コード」がある行）を
+    先頭6行から探し、その下を記録の行として受け取る。"""
+    import hantei as H
+    global _KIROKU, _KIROKU_INFO
+    rows = json.loads(rows_json) if isinstance(rows_json, str) else rows_json
+    hi = None
+    for i, r in enumerate(rows[:6]):
+        cells = [str(x).strip() if x is not None else '' for x in r]
+        if '日付' in cells and 'コード' in cells:
+            hi = i
+            break
+    if hi is None:
+        _KIROKU, _KIROKU_INFO = [], {'error': '見出しの行（日付・コード）が見つかりません。記録ファイルの「記録」シートか確かめてください'}
+        return _KIROKU_INFO
+    names = [str(x).strip() if x is not None else '' for x in rows[hi]]
+    out, bad = [], 0
+    for r in rows[hi + 1:]:
+        d = {}
+        for k, v in zip(names, r):
+            if k and v is not None and v != '':
+                d[k] = v
+        dd, cc = H.to_date(d.get('日付')), H.code_of(d.get('コード'))
+        if not dd or not cc:
+            if any(v not in (None, '') for v in r):
+                bad += 1
+            continue
+        d['日付'], d['コード'] = dd, cc
+        out.append(d)
+    _KIROKU = out
+    dates = sorted({d['日付'] for d in out})
+    missing = [c for c in ('機関高_買い', '当日終値', '合計金額', '集計ルールの版') if c not in names]
+    _KIROKU_INFO = {'file_name': file_name, 'rows': len(out), 'codes': len({d['コード'] for d in out}),
+                    'first': dates[0].isoformat() if dates else '', 'last': dates[-1].isoformat() if dates else '',
+                    'unreadable_rows': bad, 'missing_columns': missing}
+    return _KIROKU_INFO
+
+
+_P15 = ['機関高_金額', '機関高_比率', '機関高_買い', '機関高_売り', '機関中_金額', '機関中_比率', '機関中_買い', '機関中_売り',
+        '個人_金額', '個人_比率', '個人_買い', '個人_売り', '合計金額', '買い合計', '売り合計']
+_P6 = ['当日終値', '当日高値', '当日安値', '最大出来高価格帯', 'ザラバ機関買い', 'TWAP検出件数']
+
+
+def _prev_from_kiroku(today):
+    """記録ファイルから、銘柄ごとに当日より前の最後の行を前日データにする"""
+    import hantei as H
+    t = H.to_date(today)
+    last = {}
+    for d in _KIROKU:
+        if t and d['日付'] >= t:
+            continue
+        o = last.get(d['コード'])
+        if o is None or d['日付'] > o['日付']:
+            last[d['コード']] = d
+    got = {}
+    for c, d in last.items():
+        try:
+            row15 = [float(d[k]) for k in _P15]
+        except (KeyError, TypeError, ValueError):
+            continue
+        try:
+            row6 = [float(d[k]) for k in _P6]
+        except (KeyError, TypeError, ValueError):
+            row6 = None
+        got[c] = {'date': d['日付'].isoformat(), 'row15': row15, 'row6': row6,
+                  'rule_version': str(d.get('集計ルールの版') or ''), 'source': '記録ファイル', 'kind': '記録'}
+    return got
+
+
+def _alt_threshold_for(code, today):
+    """確かめ用の大口の基準：当日の月の初めより前の20営業日（記録の行）の平均売買代金で決める（5行未満なら空欄）"""
+    import hantei as H
+    import layout as L
+    t = H.to_date(today)
+    if not t:
+        return None, None
+    m0 = t.replace(day=1)
+    vals = sorted(((d['日付'], d.get('合計金額')) for d in _KIROKU
+                   if d['コード'] == code and d['日付'] < m0 and H.is_num(d.get('合計金額'))))[-20:]
+    if len(vals) < 5:
+        return None, len(vals)
+    avg = sum(v for _, v in vals) / len(vals)
+    return L.alt_threshold(avg), len(vals)
+
+
 def sort_csv_names(csv_names):
     """CSVのファイル名を銘柄コード順に並べ替えて返す。
     並べ方は転記用CSV・JSONと同じで、コードの文字列をそのまま昇順に比べる。
@@ -313,6 +409,14 @@ def check(csv_names):
         if code not in _MASTER:
             unknown.append(code)
     _TODAY = max(dates.keys()) if dates else ''
+    # v1.8：記録ファイルがあれば、前日データは記録ファイルから作る（JSON/MDは記録にない銘柄だけの予備）
+    prev_from = 'JSON/MD'
+    if _KIROKU and _TODAY:
+        kp = _prev_from_kiroku(_TODAY)
+        for c, v in kp.items():
+            _PREV[c] = v
+        prev_from = '記録ファイル'
+    kiroku_today = sorted({d['コード'] for d in _KIROKU if _TODAY and d['日付'].isoformat() == _TODAY})
     # マスタに登録があるのに、当日の歩み値CSVが渡されていない銘柄
     csv_missing = [{"code": c, "name": _MASTER[c].get('name', '')}
                    for c in sorted(_MASTER) if c not in seen]
@@ -337,6 +441,9 @@ def check(csv_names):
                                 if _PREV.get(c) and not _PREV[c].get('row6')),
         "rule_mismatch": sorted(mismatch),
         "master_count": len(_MASTER),
+        "prev_from": prev_from,
+        "kiroku": _KIROKU_INFO,
+        "kiroku_has_today": kiroku_today,
     }
 
 
@@ -347,12 +454,13 @@ def _run_engine(csv_name, csv_text, info, prev):
     """原本をそのまま実行し、標準出力を受け取る。
     原本は途中で処理を終了させる作りのため、それを受け止めてエラーとして返す。"""
     import os
-    os.makedirs('/tmp/tick', exist_ok=True)
-    csv_path = '/tmp/tick/' + re.sub(r'[^0-9A-Za-z._-]', '_', csv_name)
+    tmp = '/tmp/tick%d' % os.getpid()
+    os.makedirs(tmp, exist_ok=True)
+    csv_path = tmp + '/' + re.sub(r'[^0-9A-Za-z._-]', '_', csv_name)
     with open(csv_path, 'w', encoding='utf-8') as f:
         f.write(csv_text)
 
-    meta_path = '/tmp/tick/meta.txt'
+    meta_path = tmp + '/meta.txt'
     meta_lines = [
         '日付: %s' % info.get('date', ''),
         '銘柄コード: %s' % info.get('code', ''),
@@ -368,6 +476,8 @@ def _run_engine(csv_name, csv_text, info, prev):
 
     argv = ['tick_value_summary.py', csv_path, '--meta=' + meta_path,
             '--csv_name=' + csv_name, '--markers']
+    if info.get('alt_threshold'):
+        argv.append('--alt_threshold=%d' % info['alt_threshold'])
     if prev:
         _row = list(prev['row15']) + list(prev.get('row6') or [])
         argv.append('--prev_row=' + '\t'.join(
@@ -588,6 +698,8 @@ def run_one(csv_name, csv_text):
         _RESULTS[code] = r
         return r
     info['date'] = date_from_name or _TODAY
+    if _KIROKU:
+        info['alt_threshold'], _ = _alt_threshold_for(code, info['date'])
 
     prev = _PREV.get(code)
     prev_used, prev_note = prev, None
@@ -605,6 +717,14 @@ def run_one(csv_name, csv_text):
         return r
 
     parsed = _parse_body(body)
+    # v1.8：原本 v1.17 の「３．貼り付け用」（34項目）。古い原本では空
+    parsed['paste3'] = None
+    j = body.find('【３．貼り付け用（タブ区切り）】')
+    if j >= 0:
+        ls = body[j:].split('\n')
+        if len(ls) > 2 and len(ls[2].split('\t')) == 34:
+            parsed['paste3'] = ls[2].split('\t')
+    parsed['alt_threshold'] = info.get('alt_threshold')
     parsed.update({
         'code': code, 'name': info.get('name', ''), 'status': '完了', 'error': None,
         'master': {k: info.get(k) for k in
@@ -695,6 +815,112 @@ def _csv_text(codes):
     return buf.getvalue()
 
 
+# ============================================================
+# v1.8：記録用CSV（記録ファイルの列の並び）と判定ファイル
+# ============================================================
+_P3 = []
+for _lb in ('大口分割', '大口単発', '中口', '小口'):
+    _P3 += ['%s_金額' % _lb, '%s_比率' % _lb, '%s_買い' % _lb, '%s_売り' % _lb]
+_P3 += ['大口ネット率', '確かめ用_大口ネット率']
+for _lb in ('寄り付き', '後場寄り', '大引け'):
+    _P3 += ['%s_金額' % _lb, '%s_比率' % _lb, '%s_値段' % _lb]
+_P3 += ['大引け_直前との比較', 'VWAP', '終値とVWAPの差', '日中の値動き', '引け前30分の大口ネット', '約定の件数', '約定のあった1分間の割合']
+
+
+def _v(x):
+    if x is None:
+        return ''
+    if isinstance(x, (int, float)):
+        return x
+    t = str(x).strip()
+    n = _num(t)
+    return t if n is None else (int(n) if float(n).is_integer() and '.' not in t else n)
+
+
+def kiroku_row(code, r, today):
+    """1銘柄の集計結果を、記録ファイルの列名→値にする"""
+    import hantei as H
+    d = {'日付': H.to_date(today), 'コード': code, '銘柄名': r.get('name', '')}
+    if r.get('status') != '完了':
+        d['状態'] = 'エラー'
+        d['備考'] = re.sub(r'\s+', ' ', str(r.get('error', '')))
+        d['集計ルールの版'] = _ENGINE_VERSION
+        return d
+    p1 = r.get('paste1') or [None] * 15
+    p2 = r.get('paste2') or [None] * 6
+    for k, v in zip(_P15, p1):
+        d[k] = _v(v)
+    for k, v in zip(_P6, p2):
+        d[k] = _v(v)
+    p3 = r.get('paste3')
+    if p3:
+        for k, v in zip(_P3, p3):
+            d[k] = _v(v) if k != '大引け_直前との比較' else v
+    bb = r.get('basic') or {}
+    d['当日始値'] = _v(bb.get('opening_price'))
+    d['当日出来高'] = _v(bb.get('volume'))
+    zb = r.get('zaraba_band') or {}
+    d['ザラバ最大出来高価格帯'] = _v(zb.get('price'))
+    d['7割範囲_下端'] = _v(zb.get('va_low'))
+    d['7割範囲_上端'] = _v(zb.get('va_high'))
+    d['大引け出来高割合'] = _v(zb.get('closing_share_pct'))
+    bs = r.get('buy_score') or {}
+    d['買いスコア_基本'] = _v(bs.get('base'))
+    d['買いスコア_追加'] = _v(bs.get('extra'))
+    d['買いスコア_反証'] = _v(bs.get('counter_total'))
+    d['状態'] = '完了'
+    d['集計ルールの版'] = _ENGINE_VERSION
+    return d
+
+
+def _kiroku_csv(rows):
+    import csv as _csv
+    import layout as L
+    buf = io.StringIO()
+    w = _csv.writer(buf, lineterminator='\n')
+    w.writerow(L.REC_COLS)
+    for d in rows:
+        vals = []
+        for c in L.REC_COLS:
+            v = d.get(c, '')
+            if c == '日付' and v:
+                v = v.strftime('%Y/%m/%d')
+            vals.append(v)
+        w.writerow(vals)
+    return buf.getvalue()
+
+
+def build_outputs(codes):
+    """記録用CSVと判定ファイル（記録ファイルの全期間＋当日）を作る"""
+    import layout as L
+    today_rows = [kiroku_row(c, _RESULTS[c], _TODAY) for c in codes if c in _RESULTS]
+    csv_text = _kiroku_csv(today_rows)
+    # 貼り付け用（見出しなし・タブ区切り）。Googleスプレッドシートにそのまま貼れる
+    tsv = '\n'.join('\t'.join(str(x) for x in row) for row in __import__('csv').reader(io.StringIO(csv_text)))
+    tsv = tsv.split('\n', 1)[1] if '\n' in tsv else ''
+    res = {'kiroku_csv': csv_text, 'kiroku_tsv': tsv, 'kiroku_rows': len(today_rows)}
+    if not _KIROKU:
+        res['hantei_note'] = '記録ファイルを読み込んでいないため、判定ファイルは作りませんでした'
+        return res
+    # 記録ファイルにすでに当日の行があれば、今回の集計で置き換える（重なりは日付とコードで除く）
+    import hantei as H
+    t = H.to_date(_TODAY)
+    base = [d for d in _KIROKU if d['日付'] != t]
+    all_rows = base + [d for d in today_rows if d.get('状態') == '完了']
+    first = min(d['日付'] for d in all_rows)
+    data, summ, out = L.build_hantei_xlsx(all_rows, first_date=first)
+    # 判定ファイルの名前：記録ファイルの名前の「記録」を「判定」に置き換える（例：記録_歩み値_2027.xlsx → 判定_歩み値_2027.xlsx）
+    fn = re.sub(r'\s*\(\d+\)(?=\.xlsx$)', '', str(_KIROKU_INFO.get('file_name') or ''))
+    if fn.startswith('記録') and fn.endswith('.xlsx'):
+        hname = '判定' + fn[2:]
+    else:
+        hname = '判定_歩み値_%d.xlsx' % max(t.year if t else 2027, 2027)
+    res.update({'hantei_name': hname,
+                'hantei_b64': __import__('base64').b64encode(data).decode('ascii'),
+                'hantei_summary': summ})
+    return res
+
+
 def finalize():
     codes = sorted(_RESULTS.keys())
     done = [c for c in codes if _RESULTS[c].get('status') == '完了']
@@ -746,7 +972,16 @@ def finalize():
     with zipfile.ZipFile(mem, 'w', zipfile.ZIP_DEFLATED) as z:
         for c in done:
             z.writestr(_RESULTS[c]['md_name'], _RESULTS[c]['md_body'])
+    outs = build_outputs(codes)
     return {
+        'kiroku_csv_name': '記録用-%s.csv' % day,
+        'kiroku_csv': outs['kiroku_csv'],
+        'kiroku_tsv': outs['kiroku_tsv'],
+        'kiroku_rows': outs['kiroku_rows'],
+        'hantei_name': outs.get('hantei_name'),
+        'hantei_b64': outs.get('hantei_b64'),
+        'hantei_summary': outs.get('hantei_summary'),
+        'hantei_note': outs.get('hantei_note'),
         'csv_name': 'paste-%s.csv' % day,
         'csv': _csv_text(codes),
         'json_name': 'summary-%s.json' % day,

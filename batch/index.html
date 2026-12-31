@@ -67,7 +67,14 @@
       <span class="fname" id="nMaster">未選択</span>
     </div>
 
-    <div class="step"><span>② 前日データ（省略可・JSONまたはMD／複数選択できます）</span><button class="clr" id="cPrev">クリア</button></div>
+    <div class="step"><span>② 記録ファイル（記録_歩み値_2027.xlsx）</span><button class="clr" id="cKiroku">クリア</button></div>
+    <div class="filebox">
+      <input type="file" id="fKiroku" accept=".xlsx">
+      <span class="fname" id="nKiroku">未選択</span>
+      <div class="note">Googleドライブで「ダウンロード → Microsoft Excel（.xlsx）」したものを選びます。前日の値・確かめ用の大口の基準・判定ファイルは、この記録から作ります。</div>
+    </div>
+
+    <div class="step"><span>（予備）前日データ（記録ファイルがないときだけ・JSONまたはMD）</span><button class="clr" id="cPrev">クリア</button></div>
     <div class="filebox">
       <input type="file" id="fPrev" multiple>
       <span class="fname" id="nPrev">未選択</span>
@@ -103,20 +110,27 @@
     <div class="step">書き出し</div>
     <div class="status ok" id="outMsg"></div>
     <div class="actions" style="margin-top:10px">
-      <button class="ghost" id="dlCsv">転記用CSV</button>
+      <button class="run" id="cpRows">記録の行をコピー</button>
+      <button class="run" id="dlHantei">判定ファイル（xlsx）</button>
+    </div>
+    <div class="note">「記録の行をコピー」のあと、記録ファイルの最後の行の下（A列）を選び、<b>値のみ貼り付け（Ctrl＋Shift＋V）</b>します。判定ファイルは、Googleドライブの判定_歩み値_2027.xlsx を「新しい版をアップロード」で差し替えます。</div>
+    <div class="status" id="hanteiMsg" style="margin-top:6px"></div>
+    <div class="actions" style="margin-top:10px">
+      <button class="ghost" id="dlKiroku">記録用CSV</button>
       <button class="ghost" id="dlJson">前日データJSON</button>
       <button class="ghost" id="dlZip">銘柄ごとMD（ZIP）</button>
     </div>
-    <div class="note">保存できないときは、同じボタンをもう一度押すと共有の画面が開きます。</div>
+    <div class="note">保存できないときは、同じボタンをもう一度押すと共有の画面が開きます。記録用CSVは、コピーがうまくいかないときの予備です（1行目は列の名前）。</div>
   </div>
 </div>
 
 <script src="../pyodide/pyodide.js"></script>
+<script src="../ema/lib/xlsx.full.min.js"></script>
 <script>
-const PAGE_VERSION = 'v1.1';   // 画面（index.html）の版。差し替えたら1つ上げる
+const PAGE_VERSION = 'v1.2';   // 画面（index.html）の版。差し替えたら1つ上げる
 const $ = (id) => document.getElementById(id);
 let py = null, out = null, running = false;
-const files = { master: null, prev: [], csv: [] };
+const files = { master: null, kiroku: null, prev: [], csv: [] };
 const doneNames = new Set();
 
 function setMsg(t, cls){ const m=$('msg'); m.textContent=t; m.className='status'+(cls?' '+cls:''); }
@@ -127,16 +141,20 @@ async function boot(){
   py = await loadPyodide({ indexURL: '../pyodide/' });
   const bust = '?t=' + Date.now();
   const engine = await (await fetch('../tick_value_summary.py' + bust, { cache: 'no-store' })).text();
-  const runner = await (await fetch('./batch_runner.py' + bust, { cache: 'no-store' })).text();
-  py.FS.writeFile('/home/pyodide/batch_runner.py', runner);
+  // v1.2：判定ファイルを作る部品（hantei.py・layout.py・xlsxwrite.py）も読み込む
+  for (const name of ['batch_runner.py', 'hantei.py', 'layout.py', 'xlsxwrite.py']) {
+    const txt = await (await fetch('./' + name + bust, { cache: 'no-store' })).text();
+    py.FS.writeFile('/home/pyodide/' + name, txt);
+  }
   py.runPython('import sys; sys.path.insert(0, "/home/pyodide")');
   py.globals.set('ENGINE_SRC', engine);
   const info = py.runPython(`
-import json, batch_runner as B
-json.dumps(B.load_engine(ENGINE_SRC))`);
+import json, batch_runner as B, hantei as H
+d = B.load_engine(ENGINE_SRC); d['judge_version'] = H.RULE_VERSION
+json.dumps(d)`);
   const v = JSON.parse(info);
-  $('ver').textContent = 'ルール版 ' + v.rule_version + ' ／ 係 ' + (v.runner_version || '不明')
-    + ' ／ 画面 ' + PAGE_VERSION;
+  $('ver').textContent = '集計ルール ' + v.rule_version + ' ／ 判定ルール ' + v.judge_version
+    + ' ／ 係 ' + (v.runner_version || '不明') + ' ／ 画面 ' + PAGE_VERSION;
   setMsg('ファイルを選んでください');
   $('btnCheck').disabled = false;
 }
@@ -150,11 +168,13 @@ function pick(input, label, key, multi){
   });
 }
 pick($('fMaster'), $('nMaster'), 'master', false);
+pick($('fKiroku'), $('nKiroku'), 'kiroku', false);
 pick($('fPrev'), $('nPrev'), 'prev', true);
 pick($('fCsv'), $('nCsv'), 'csv', true);
 
 function clearOne(key){
   const map = { master: ['fMaster', 'nMaster', false],
+                kiroku: ['fKiroku', 'nKiroku', false],
                 prev: ['fPrev', 'nPrev', true],
                 csv: ['fCsv', 'nCsv', true] };
   const [inputId, labelId, multi] = map[key];
@@ -177,11 +197,12 @@ function resetRun(){
   setMsg('ファイルを選んでください');
 }
 $('cMaster').addEventListener('click', () => clearOne('master'));
+$('cKiroku').addEventListener('click', () => clearOne('kiroku'));
 $('cPrev').addEventListener('click', () => clearOne('prev'));
 $('cCsv').addEventListener('click', () => clearOne('csv'));
 $('btnClearAll').addEventListener('click', () => {
   if (running) { setMsg('集計の途中です。終わってからクリアしてください。', 'err'); return; }
-  clearOne('master'); clearOne('prev'); clearOne('csv');
+  clearOne('master'); clearOne('kiroku'); clearOne('prev'); clearOne('csv');
 });
 
 async function loadInputs(){
@@ -189,6 +210,25 @@ async function loadInputs(){
   if (!files.csv.length) throw new Error('歩み値CSVを選んでください');
   py.globals.set('MASTER_MD', await files.master.text());
   const m = JSON.parse(py.runPython('json.dumps(B.load_master(MASTER_MD))'));
+
+  // 記録ファイル：「記録」シート（なければ、見出しに日付・コードがある最初のシート）を読む
+  let k = { rows: 0 };
+  if (files.kiroku) {
+    const wb = XLSX.read(await files.kiroku.arrayBuffer(), { type: 'array' });
+    let rows = null;
+    const names = wb.SheetNames.includes('記録') ? ['記録'] : wb.SheetNames;
+    for (const n of names) {
+      const a = XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, raw: true, defval: null });
+      if (a.slice(0, 6).some(r => r && r.includes('日付') && r.includes('コード'))) { rows = a; break; }
+    }
+    if (!rows) throw new Error('記録ファイルに「日付」「コード」の見出しが見つかりません。判定ファイルではなく記録ファイルを選んでください');
+    py.globals.set('KIROKU_JSON', JSON.stringify(rows));
+    py.globals.set('KIROKU_NAME', files.kiroku.name);
+    k = JSON.parse(py.runPython('json.dumps(B.load_kiroku(KIROKU_JSON, KIROKU_NAME))'));
+    if (k.error) throw new Error(k.error);
+  } else {
+    py.runPython('B.load_kiroku("[]")');
+  }
 
   const prev = [];
   for (const f of files.prev) prev.push({ name: f.name, text: await f.text() });
@@ -203,19 +243,21 @@ async function loadInputs(){
 
   py.globals.set('CSV_NAMES', JSON.stringify(files.csv.map(f => f.name)));
   const c = JSON.parse(py.runPython('json.dumps(B.check(json.loads(CSV_NAMES)))'));
-  return { m, p, c };
+  return { m, p, c, k };
 }
 
 $('btnCheck').addEventListener('click', async () => {
   try {
     setMsg('確認しています…');
-    const { m, p, c } = await loadInputs();
+    const { m, p, c, k } = await loadInputs();
     const L = [];
     L.push('銘柄マスタ: ' + m.count + '件（版 ' + (m.master_version || '不明') + '）');
     L.push('歩み値CSV: ' + c.files + '件 ／ 銘柄 ' + c.codes + '件');
     L.push('対象日: ' + (c.today || '読み取れません'));
-    L.push('前日データ: ' + p.count + '件（今回の対象で ' + c.prev_found + '件）');
-    L.push('判定の正本は集計ブックです。画面とMDの判定は参考の値です。');
+    if (files.kiroku) L.push('記録ファイル: ' + k.rows + '行 ／ ' + k.codes + '銘柄 ／ ' + k.first + '〜' + k.last);
+    else L.push('記録ファイル: なし（判定ファイルは作りません）');
+    L.push('前日データ: ' + c.prev_from + 'から（今回の対象で ' + c.prev_found + '件）');
+    L.push('判定の正本は判定ファイルです。画面とMDの判定は参考の値です。');
     const errs = [];
     if (c.csv_missing && c.csv_missing.length) {
       const names = c.csv_missing.map(x => x.code + ' ' + (x.name || ''));
@@ -225,6 +267,11 @@ $('btnCheck').addEventListener('click', async () => {
     }
     if (errs.length) { L.push('', 'エラー:'); errs.forEach(e => L.push('  ・' + e)); }
     const warn = [];
+    if (files.kiroku && c.today && k.last && c.today <= k.last)
+      warn.push('記録ファイルにすでに ' + c.today + ' 以降の行があります（' + (c.kiroku_has_today || []).length
+        + '銘柄）。判定ファイルは今回の集計で置き換えて作りますが、記録への二重貼り付けに気をつけてください');
+    if (k.missing_columns && k.missing_columns.length) warn.push('記録ファイルに見つからない列: ' + k.missing_columns.join('、'));
+    if (k.unreadable_rows) warn.push('記録ファイルで日付かコードを読めない行: ' + k.unreadable_rows + '行');
     if (c.duplicated.length) warn.push('銘柄コードの重複: ' + c.duplicated.join('、'));
     if (c.not_in_master.length) warn.push('マスタに未登録: ' + c.not_in_master.join('、'));
     if (c.name_unreadable.length) warn.push('ファイル名を読めません: ' + c.name_unreadable.join('、'));
@@ -290,6 +337,16 @@ $('btnRun').addEventListener('click', async () => {
       + '　逆行吸収 ' + sm.absorb_reverse.length + '件'
       + '　機関吸収型 ' + sm.absorb_inst.length + '件'
       + '　旧押し目 ' + sm.dip_buy_candidates.length + '件';
+    const hs = out.hantei_summary;
+    if (hs) {
+      const t = hs.today || {};
+      $('hanteiMsg').textContent = '判定ファイル：' + hs.rows + '行（記録の最終日 ' + hs.last_date + '）　当日の押し目：両方 '
+        + (t['両方'] || 0) + '件 ／ 新押し目 ' + (t['新押し目'] || 0) + '件 ／ 押し目判定 ' + (t['押し目判定'] || 0) + '件';
+      $('dlHantei').disabled = false;
+    } else {
+      $('hanteiMsg').textContent = out.hantei_note || '';
+      $('dlHantei').disabled = true;
+    }
     $('prog').textContent = '集計が終わりました。';
     setMsg('集計が終わりました。', 'ok');
   } catch (e) {
@@ -318,7 +375,18 @@ async function give(name, data, type, bom){
   a.href = url; a.download = name; document.body.appendChild(a); a.click();
   setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 1000);
 }
-$('dlCsv').addEventListener('click', () => out && give(out.csv_name, out.csv, 'text/csv', true));
+$('dlKiroku').addEventListener('click', () => out && give(out.kiroku_csv_name, out.kiroku_csv, 'text/csv', true));
+$('dlHantei').addEventListener('click', () => out && out.hantei_b64 && give(out.hantei_name, b64ToBytes(out.hantei_b64),
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'));
+$('cpRows').addEventListener('click', async () => {
+  if (!out) return;
+  try {
+    await navigator.clipboard.writeText(out.kiroku_tsv);
+    setMsg('記録の行（' + out.kiroku_rows + '行）をコピーしました。記録ファイルの最後の行の下に「値のみ貼り付け」してください。', 'ok');
+  } catch (e) {
+    setMsg('コピーできませんでした。「記録用CSV」を保存して、2行目から下を貼り付けてください。', 'err');
+  }
+});
 $('dlJson').addEventListener('click', () => out && give(out.json_name, out.json, 'application/json'));
 $('dlZip').addEventListener('click', () => out && give(out.zip_name, b64ToBytes(out.zip_b64), 'application/zip'));
 

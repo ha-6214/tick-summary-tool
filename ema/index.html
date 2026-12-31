@@ -36,7 +36,7 @@
   .empty { color:#999; font-size:14px; margin:0; }
   #preview canvas { width:100%; height:auto; border-radius:6px; display:block; }
   .nav { display:flex; align-items:center; gap:10px; margin:8px 0 12px; font-size:14px; flex-wrap:wrap; }
-  .actions { display:flex; gap:10px; flex-wrap:wrap; }
+  .actions { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin:6px 0 10px; }
   .ver { font-size:12px; color:#999; text-align:right; }
 </style>
 </head>
@@ -49,7 +49,7 @@
 
   <section class="card">
     <div class="head"><h2>① ファイルを選ぶ</h2><button class="small" id="clear1">クリア</button></div>
-    <div class="row"><span>歩み値集計表（xlsx・複数選択できます）</span>
+    <div class="row"><span>歩み値集計表・記録ファイル・判定ファイル（xlsx・複数選択できます）</span>
       <span><label class="filebtn">ファイルを選ぶ<input type="file" id="books" accept=".xlsx" multiple></label><span class="fname" id="booksName">未選択</span></span></div>
     <div class="row"><span>銘柄リスト（md）</span>
       <span><label class="filebtn">ファイルを選ぶ<input type="file" id="list" accept=".md,.txt"></label><span class="fname" id="listName">未選択</span></span></div>
@@ -65,7 +65,7 @@
     <div class="row"><span>出力</span><span>
       <label><input type="checkbox" id="outPdf" checked> PDF（全銘柄）</label>
       &nbsp;&nbsp;<label><input type="checkbox" id="outPng" checked> PNG（PNG出力に○の銘柄）</label></span></div>
-    <p class="note">EMAは読み込んだ全期間で計算し、表示する期間だけを画像にします。需給の帯は、銘柄ごとに直近120営業日の記録で計算します。信用残CSVを選ぶと、信用買い・売りの平均単価の線と、信用倍率・残高の増減も描きます。</p>
+    <p class="note">2026年の歩み値集計表と、2027年の記録ファイル・判定ファイルをいっしょに選べます（同じ日・同じ銘柄の行は新しいファイルを使います）。EMAは読み込んだ全期間で計算し、表示する期間だけを画像にします。需給の帯は、銘柄ごとに直近120営業日の記録で計算します。信用残CSVを選ぶと、信用買い・売りの平均単価の線と、信用倍率・残高の増減も描きます。</p>
   </section>
 
   <section class="card">

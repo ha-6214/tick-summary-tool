@@ -1,14 +1,18 @@
 /*
  * EMAバンド画像作成（ブラウザ版）
  * 入力：歩み値集計表（xlsx、複数可。記録シートと判定シートだけを読む）と銘柄リスト（md）
+ *       v1.5から、2027年の記録ファイル（記録_歩み値_2027.xlsx）と判定ファイル（判定_歩み値_2027.xlsx）も読む。
+ *       ファイルの名前ではなく中身（シートと列の名前）で見分ける
  * 出力：全銘柄のPDF（A4横・1ページ1銘柄・リストの順）と、PNG出力に○の銘柄のPNG（zip）
  * 表示の仕様は Python の試作（ema_band_chart.py の dark 表示）に合わせている
  */
 'use strict';
 
-const APP_VERSION = 'v1.4';
+const APP_VERSION = 'v1.5';
 // v1.1：判定シートの値が空の行を「合わない行」と数えない
 // v1.2：記録が途中から始まる銘柄は横軸を最初の記録日から／中段の説明と凡例を枠の外へ／▼が切れないよう余白／PDFを小さく
+// v1.5：記録ファイル・判定ファイル（2027年から）に対応。判定ファイルの判定は日付とコードで結び付ける。
+//       日足の情報ファイル（全銘柄・1ファイル。デイトレのページが読む）を書き出す
 // v1.4：信用残CSV（なくてもよい）を読み、信用買い・売りの平均単価の線と、信用倍率・残高の増減を描く
 // v1.3：需給の帯（直近120件の売買代金を価格帯に割り振った帯と、右側の価格帯ごとの代金の欄）を追加。②で表示を切り替え
 const PDF_SCALE = 1.6;     // PDFに貼る画像：2240×1600（A4横で約200dpi）
@@ -23,6 +27,8 @@ const REC_COLS = {
   low: '当日安値', poc: '最大出来高価格帯', total: '合計金額',
   ihb: '機関高_買い', imb: '機関中_買い', ihs: '機関高_売り', ims: '機関中_売り', rb: '個人_買い', rs: '個人_売り',
   vaL: '7割範囲_下端', vaH: '7割範囲_上端',   // Ver4.17から。ない古いブックは安値〜高値に均等に割り振る
+  cover: '約定のあった1分間の割合', vwap: 'VWAP', zpoc: 'ザラバ最大出来高価格帯',   // v1.5：記録ファイルから（日足の情報に使う）
+  bigNet: '大口ネット率',
 };
 const REC_NEED = ['date', 'code', 'close', 'high', 'low', 'poc', 'total', 'ihb', 'imb', 'ihs', 'ims', 'rb', 'rs'];
 const JUD_COLS = {
@@ -30,6 +36,13 @@ const JUD_COLS = {
   U: '新押し目（下落×大口買い×個人売り）', V: '要注意（安値引け×TWAP）', W: '逆行吸収（補助）',
   X: '機関吸収型押し目（補助）', AA: '上昇×大口買い（補助）', F: '見送り判定',
 };
+// v1.5：判定ファイル（判定シート・旧ルールシート）の列の名前。判定の種類の列があれば判定ファイルとみなす
+const JUD2_COLS = {
+  date: '日付', code: 'コード', kind: '判定の種類',
+  U: '新押し目', V: '要注意', W: '逆行吸収', X: '機関吸収型押し目', AA: '上昇×大口買い', E: '押し目判定',
+};
+const OLD2_COLS = { date: '日付', code: 'コード', F: '見送り判定' };
+const JKEYS = ['U', 'V', 'W', 'X', 'AA', 'F'];
 
 // dark 表示の色（試作と同じ）
 const C = {
@@ -106,11 +119,17 @@ function headerMap(rows, cols) {
 async function readBook(file) {
   const buf = await file.arrayBuffer();
   const wb = XLSX.read(buf, {
-    type: 'array', sheets: ['記録', '判定'], dense: true,
+    type: 'array', sheets: ['記録', '判定', '旧ルール'], dense: true,
     cellFormula: false, cellHTML: false, cellText: false, cellStyles: false,
   });
-  if (!wb.Sheets['記録']) throw new Error(`${file.name}：記録シートが見つかりません`);
   const opt = { header: 1, raw: true, defval: null, blankrows: true };
+  if (!wb.Sheets['記録']) {
+    // v1.5：判定ファイル（記録シートがなく、判定シートに「判定の種類」の列がある）
+    const jd = wb.Sheets['判定'] ? XLSX.utils.sheet_to_json(wb.Sheets['判定'], opt) : null;
+    const h2 = jd ? headerMap(jd, JUD2_COLS) : null;
+    if (h2 && h2.map.kind >= 0) return readJudgeFile(file.name, jd, h2, wb.Sheets['旧ルール'] ? XLSX.utils.sheet_to_json(wb.Sheets['旧ルール'], opt) : null);
+    throw new Error(`${file.name}：記録シートが見つかりません（歩み値集計表・記録ファイル・判定ファイルのどれでもありません）`);
+  }
   const rec = XLSX.utils.sheet_to_json(wb.Sheets['記録'], opt);
   const jud = wb.Sheets['判定'] ? XLSX.utils.sheet_to_json(wb.Sheets['判定'], opt) : null;
 
@@ -137,6 +156,8 @@ async function readBook(file) {
       inst: num(r[R.ihb]) + num(r[R.imb]) - num(r[R.ihs]) - num(r[R.ims]),
       instAny: [R.ihb, R.imb, R.ihs, R.ims].some((c) => { const v = num(r[c]); return Number.isFinite(v) && v !== 0; }),
       vaL: R.vaL >= 0 ? num(r[R.vaL]) : NaN, vaH: R.vaH >= 0 ? num(r[R.vaH]) : NaN,
+      cover: R.cover >= 0 ? num(r[R.cover]) : NaN, vwap: R.vwap >= 0 ? num(r[R.vwap]) : NaN,
+      zpoc: R.zpoc >= 0 ? num(r[R.zpoc]) : NaN, bigNet: R.bigNet >= 0 ? num(r[R.bigNet]) : NaN, kind: '',
       ret: num(r[R.rb]) - num(r[R.rs]),
       U: '', V: '', W: '', X: '', AA: '', F: '',
     };
@@ -161,9 +182,39 @@ async function readBook(file) {
   if (!rows.length) throw new Error(`${file.name}：記録シートにデータがありません`);
   const dates = rows.map((x) => x.date).sort();
   return {
+    type: hJ ? 'book' : 'kiroku',
     name: file.name, rows, first: dates[0], last: dates[dates.length - 1],
     hasJudge: !!hJ, judgeFilled, mismatch, hasVA: R.vaL >= 0 && R.vaH >= 0,
   };
+}
+
+// v1.5：判定ファイル。判定は日付＋コードで記録の行に結び付ける（行の順番に関係しない）
+function readJudgeFile(name, jd, h2, old) {
+  const J = h2.map, judge = new Map();
+  for (let i = h2.hr + 1; i < jd.length; i++) {
+    const j = jd[i];
+    if (!j) continue;
+    const date = toDate(j[J.date]), code = codeStr(j[J.code]);
+    if (!date || !code) continue;
+    const o = { F: '' };
+    for (const k of ['U', 'V', 'W', 'X', 'AA', 'kind']) o[k] = J[k] >= 0 && j[J[k]] != null ? String(j[J[k]]) : '';
+    judge.set(date + '|' + code, o);
+  }
+  if (old) {
+    const ho = headerMap(old, OLD2_COLS);
+    if (ho && ho.map.F >= 0) {
+      for (let i = ho.hr + 1; i < old.length; i++) {
+        const j = old[i];
+        if (!j) continue;
+        const key = toDate(j[ho.map.date]) + '|' + codeStr(j[ho.map.code]);
+        const o = judge.get(key);
+        if (o && j[ho.map.F] != null) o.F = String(j[ho.map.F]);
+      }
+    }
+  }
+  if (!judge.size) throw new Error(`${name}：判定シートにデータがありません`);
+  const dates = [...judge.keys()].map((k) => k.slice(0, 10)).sort();
+  return { type: 'judge', name, rows: [], judge, first: dates[0], last: dates[dates.length - 1], hasJudge: true, judgeFilled: judge.size, mismatch: 0, hasVA: true };
 }
 
 /* ---------- 銘柄リスト ---------- */
@@ -189,10 +240,13 @@ function parseList(text) {
 /* ---------- 複数ブックの結合 ---------- */
 function mergeBooks(books) {
   const notices = [];
-  const order = [...books].sort((a, b) => (a.last < b.last ? -1 : a.last > b.last ? 1 : 0));
+  // 最新データの日が新しいファイルを後にする（同じ日なら、歩み値集計表より記録ファイルを後にして優先する）
+  const rank = { book: 0, kiroku: 1, judge: 2 };
+  const order = [...books].sort((a, b) => (a.last < b.last ? -1 : a.last > b.last ? 1 : rank[a.type] - rank[b.type]));
   const map = new Map();
   const diffs = new Map();
   for (const b of order) {
+    if (b.type === 'judge') continue;
     for (const r of b.rows) {
       const key = r.date + '|' + r.code;
       const old = map.get(key);
@@ -203,13 +257,32 @@ function mergeBooks(books) {
           diffs.set(dk, (diffs.get(dk) || 0) + 1);
         }
       }
-      map.set(key, { ...r, src: b.name });   // 最新データの日が新しいブックの行を使う
+      const nr = { ...r, src: b.name };     // 最新データの日が新しいブックの行を使う
+      // v1.5：記録ファイルの行には判定がないため、前のブックの判定を控えておく（判定ファイルに行がなければこれを使う）
+      if (old && b.type === 'kiroku') nr.prevJ = old.prevJ || Object.fromEntries(JKEYS.map((k) => [k, old[k] || '']));
+      map.set(key, nr);
     }
   }
   for (const [k, n] of diffs) {
     const [a, b] = k.split('→');
     notices.push(`${a} と ${b} で、同じ銘柄・同じ日の値が違う行が ${n} 件あります（新しいほうの ${b} の値を使いました）`);
   }
+  // v1.5：判定ファイルの判定を、日付とコードが同じ行に入れる（判定ファイルが複数なら新しいほうを優先）
+  let applied = 0, orphan = 0;
+  for (const b of order.filter((x) => x.type === 'judge')) {
+    for (const [key, j] of b.judge) {
+      const r = map.get(key);
+      if (!r) { orphan++; continue; }
+      for (const k of JKEYS) r[k] = j[k] || '';
+      r.kind = j.kind || '';
+      r.judged = true;
+      applied++;
+    }
+  }
+  for (const r of map.values()) if (r.prevJ && !r.judged) for (const k of JKEYS) r[k] = r.prevJ[k];
+  if (orphan) notices.push(`判定ファイルの ${orphan} 行は、記録に同じ日付・コードの行がないため使いませんでした`);
+  const kir = order.filter((x) => x.type === 'kiroku');
+  if (kir.length && !order.some((x) => x.type === 'judge')) notices.push('記録ファイルの日の判定のマークは出ません（判定ファイルもいっしょに選ぶと出ます）');
   const byCode = new Map();
   const calSet = new Set();
   for (const r of map.values()) {
@@ -820,7 +893,9 @@ function build() {
   if (!S.books.length || !S.list) return;
   S.merged = mergeBooks(S.books);
   const notices = [...S.merged.notices];
+  if (!S.books.some((b) => b.type !== 'judge')) { setStatus('判定ファイルだけでは画像を作れません。記録ファイルか歩み値集計表もいっしょに選んでください', 'err'); return; }
   S.books.forEach((b) => {
+    if (b.type === 'judge' || b.type === 'kiroku') { if (zonesOn() && !b.hasVA) notices.push(`${b.name}：7割範囲の列がありません`); return; }
     if (!b.hasJudge) notices.push(`${b.name}：判定シートがないため、判定のマークは出しません`);
     else if (b.judgeFilled === 0) notices.push(`${b.name}：判定シートに値がありません。Excelで開いて保存し直すと、判定のマークが出ます`);
     if (zonesOn() && !b.hasVA) notices.push(`${b.name}：7割範囲の列がないため、このブックの日は、需給の帯の計算で安値〜高値に均等に割り振ります`);
@@ -866,15 +941,23 @@ function renderResult() {
   });
   box.appendChild(stats);
   const tb = el('table');
-  const hr = el('tr'); ['読み込んだファイル', 'データの期間', '行数'].forEach((t) => hr.appendChild(el('th', null, t))); tb.appendChild(hr);
-  [...S.books].sort((a, b) => (a.first < b.first ? -1 : 1)).forEach((b) => {
+  const hr = el('tr'); ['読み込んだファイル', '種類', 'データの期間', '行数'].forEach((t) => hr.appendChild(el('th', null, t))); tb.appendChild(hr);
+  const TYPE = { book: '歩み値集計表（記録＋判定）', kiroku: '記録ファイル', judge: '判定ファイル' };
+  [...S.books].sort((a, b) => (a.first < b.first ? -1 : a.first > b.first ? 1 : a.type < b.type ? 1 : -1)).forEach((b) => {
     const tr = el('tr');
     tr.appendChild(el('td', null, b.name));
+    tr.appendChild(el('td', null, TYPE[b.type] || ''));
     tr.appendChild(el('td', null, `${ymdSlash(b.first)}〜${ymdSlash(b.last)}`));
-    tr.appendChild(el('td', null, b.rows.length.toLocaleString()));
+    tr.appendChild(el('td', null, (b.type === 'judge' ? b.judge.size : b.rows.length).toLocaleString()));
     tb.appendChild(tr);
   });
   box.appendChild(tb);
+  const da = el('div', { class: 'actions' });
+  const db = el('button', null, '日足の情報を保存（デイトレ用・全銘柄）');
+  db.onclick = () => run(makeDaily);
+  da.appendChild(db);
+  da.appendChild(el('span', { class: 'note' }, `読み込んだ全銘柄（${S.merged.byCode.size}銘柄）の、最新の日の値・EMA・需給の帯・信用の平均単価を1つのファイルにします。`));
+  box.appendChild(da);
   if (S.notices.length) {
     const nb = el('div', { class: 'notices' });
     S.notices.forEach((t) => nb.appendChild(el('p', null, '⚠ ' + t)));
@@ -960,6 +1043,57 @@ async function makePng() {
   const name = `EMAバンド_PNG_${latestTag()}.zip`;
   download(await zip.generateAsync({ type: 'blob' }), name);
   setStatus(`${name} を保存しました（${list.length}銘柄）`, 'ok');
+}
+
+/* ---------- v1.5：日足の情報ファイル（デイトレのページが読む） ---------- */
+const DAILY_FORMAT = '1.0';
+const LIQ = { use: 99, care: 95 };   // 前日の約定のあった1分間の割合：99%以上＝使う／95%以上＝注意／それ未満＝外す
+const r2 = (v) => (Number.isFinite(v) ? Math.round(v * 100) / 100 : null);
+function dailyInfo() {
+  const cal = S.merged.cal, last = cal[cal.length - 1];
+  const stocks = {};
+  let n = 0, stale = 0;
+  for (const [code, src] of S.merged.byCode) {
+    const st = prepare(code, '', src, []);
+    if (!st) continue;
+    const rows = st.rows, r = rows[rows.length - 1];
+    if (r.date !== last) stale++;
+    const z = st.zones || {};
+    let mg = null;
+    if (st.margin && st.margin.days.length) {
+      const d = st.margin.days[st.margin.days.length - 1];
+      mg = { date: d.date, buy_avg: r2(d.buyAvg), sell_avg: r2(d.sellAvg), buy_shares: d.bS, sell_shares: d.sS,
+        ratio: d.sS > 0 ? r2(d.bS / d.sS) : null };
+    }
+    const cover = Number.isFinite(r.cover) ? r.cover : null;
+    stocks[code] = {
+      name: st.name, date: r.date,
+      day: { open: r2(r.open), high: r2(r.high), low: r2(r.low), close: r2(r.close), vwap: r2(r.vwap), poc: r2(r.poc), zaraba_poc: r2(r.zpoc),
+        va_low: r2(r.vaL), va_high: r2(r.vaH), turnover_oku: r2(r.turnover), big_net: r2(r.bigNet), inst_net: r2(r.inst), ret_net: r2(r.ret) },
+      band: { hi5: r2(r.hi5), lo5: r2(r.lo5), cl5: r2(r.cl5), hi20: r2(r.hi20), lo20: r2(r.lo20), cl20: r2(r.cl20), gap: r.gap },
+      zones: (z.zones || []).map((q) => ({ lo: r2(q.lo), hi: r2(q.hi), share: r2(q.share * 100), net: r2(q.net), kind: q.kind, pos: q.pos })),
+      zone_days: z.n || 0,
+      margin: mg,
+      judge: { kind: r.kind || '', new_dip: r.U || '', caution: r.V || '' },
+      cover_pct: cover,
+      liquidity: cover == null ? '不明' : cover >= LIQ.use ? '使う' : cover >= LIQ.care ? '注意' : '外す',
+      split_adjusted: rows.some((x, i) => i > 0 && x.close / rows[i - 1].close < 0.6),
+    };
+    n++;
+  }
+  return { format: '日足の情報', format_version: DAILY_FORMAT, made_by: `EMAバンド画像作成 ${APP_VERSION}`,
+    made_at: new Date().toISOString(), last_date: last, stock_count: n, stale_count: stale,
+    files: S.books.map((b) => b.name), margin_loaded: !!S.margin,
+    notes: '値は分割・併合を補正したあとの値。band はその日のEMA（5・20）。zones は直近120営業日の需給の帯。liquidity は前日の約定のあった1分間の割合による1分足の使いどころ。',
+    stocks };
+}
+async function makeDaily() {
+  setStatus('日足の情報を作っています…');
+  await sleep();
+  const d = dailyInfo();
+  const name = `日足の情報_${latestTag()}.json`;
+  download(new Blob([JSON.stringify(d)], { type: 'application/json' }), name);
+  setStatus(`${name} を保存しました（${d.stock_count}銘柄${d.stale_count ? `。うち ${d.stale_count} 銘柄は最新の日のデータがありません` : ''}）`, 'ok');
 }
 
 function resetOut() { PV = null; S.merged = null; S.charts = []; S.notices = []; S.idx = 0; emptyBox('result', 'ファイルを選ぶと、ここに結果が出ます。'); emptyBox('preview', 'ファイルを選ぶと、ここに画像が出ます。'); }

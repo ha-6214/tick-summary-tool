@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-歩み値CSV 固定集計スクリプト v1.16（需給構造判定つき・ザラバ価格帯つき）
+歩み値CSV 固定集計スクリプト v1.17（需給構造判定つき・ザラバ価格帯つき・新しい分類つき）
 ──────────────────────────────────
 入力: 歩み値CSV（値段,株数,金額,時刻）
 出力: 集計結果テキスト（分析推論プロンプトへの入力用）
@@ -24,6 +24,7 @@
     --margin_buy=24753100          信用買い残
     --margin_ratio=21.91           信用倍率
     --threshold=5000000            機関／個人を分ける金額（省略時500万円）
+    --alt_threshold=20000000       確かめ用の大口の基準（銘柄ごとの段階表の金額。一括集計の係が渡す。省略時は空欄）
 
   前日データ（前日比が必要な判定に使用。省略すると「判定不能」になる）:
     --prev=前日の集計結果.md        前日のファイルを読み込む
@@ -54,7 +55,15 @@ from collections import defaultdict
 # ============================================================
 # ルール版番号（出力・ファイル名の照合に使用）
 # ============================================================
-RULE_VERSION = "v1.16"
+RULE_VERSION = "v1.17"
+# v1.17（2026-12-31）：新しい分類を「３．貼り付け用」として出力に足した。
+#   板寄せ（寄り付き・後場寄り・大引け）を先に取り出し、残りのザラバの約定を
+#   大口・分割（500万円以上・連続/TWAPの形）／大口・単発（500万円以上・形なし）／
+#   中口（100万〜500万円）／小口（100万円未満）に分ける。7区分の金額の合計は売買代金に一致する。
+#   あわせて VWAP・終値とVWAPの差・日中の値動き・引け前30分の大口ネット・約定の件数・
+#   約定のあった1分間の割合・確かめ用の大口ネット率を出す。
+#   １．２．の貼り付け行（今の機関高・機関中・個人など）と、判定・スコアの計算は v1.16 から変えていない。
+TH_SMALL = 1_000_000     # 中口と小口の境目（円）
 # v1.16（2026-12-09）：大引け（15:30:00）を除いた「ザラバの価格帯」を出力に足した。
 #   ザラバ最大出来高価格帯・出来高の7割が集まった範囲（下端・上端）・大引けの出来高の割合。
 #   判定・買いスコア・売りスコアの計算は v1.15 から変えていない
@@ -336,6 +345,7 @@ if not _yh.replace('.', '', 1).isdigit():
 YEAR_HIGH = int(float(_yh))                             # 年初来高値（円）
 
 THRESHOLD_AMOUNT = int(opts.get('threshold', 5_000_000))  # 機関/個人の閾値（円）
+ALT_THRESHOLD = int(float(opts['alt_threshold'])) if opts.get('alt_threshold') else None  # 確かめ用の大口の基準（円）
 
 # --- 基本情報の付帯項目（未指定は空欄表示） ---
 INFO_DATE          = opts.get('date', '')            # 日付
@@ -923,6 +933,97 @@ def main():
                 closing_direction = "同値（直前方向引き継ぎ）"
 
     # ============================================================
+    # 13. 新しい分類（v1.17）
+    #   板寄せ：寄り付き＝その日の最初の約定の時刻に、最初の値段と同じ値段で決まった約定
+    #           後場寄り＝12:30以降の最初の約定の時刻に、その値段と同じ値段で決まった約定
+    #           大引け＝15:30:00の約定
+    #   ザラバ（板寄せ以外）：500万円以上は、連続/TWAPの形（機関高と同じ見分け方）なら大口・分割、
+    #           そうでなければ大口・単発。100万〜500万円は中口、100万円未満は小口。
+    #   比率・買い・売りの分母は売買代金の合計（今の分類と同じ）
+    # ============================================================
+    n_rows = len(rows)
+    t0, p0 = rows[0]['time'], rows[0]['price']
+    is_open = [r['time'] == t0 and r['price'] == p0 for r in rows]
+    is_pm_open = [False] * n_rows
+    for i, r in enumerate(rows):
+        if to_seconds(r['time']) >= 12 * 3600 + 30 * 60 and not is_closing_flag[i] and not is_open[i]:
+            t1, p1 = r['time'], r['price']
+            for j in range(i, n_rows):
+                if rows[j]['time'] != t1:
+                    break
+                if rows[j]['price'] == p1 and not is_closing_flag[j]:
+                    is_pm_open[j] = True
+            break
+    cat = {k: {'amt': 0, 'buy': 0, 'sell': 0} for k in ('split', 'single', 'mid', 'small')}
+    auc = {k: {'amt': 0, 'vol': 0, 'price': None} for k in ('open', 'pm_open', 'close')}
+    alt_buy = alt_sell = 0
+    late_buy = late_sell = 0
+    minutes = set()
+    for i, r in enumerate(rows):
+        a, d = r['amount'], directions[i]
+        if is_closing_flag[i] or is_open[i] or is_pm_open[i]:
+            k = 'close' if is_closing_flag[i] else ('open' if is_open[i] else 'pm_open')
+            auc[k]['amt'] += a; auc[k]['vol'] += r['volume']
+            if auc[k]['price'] is None:
+                auc[k]['price'] = r['price']
+            continue
+        if a >= THRESHOLD_AMOUNT:
+            k = 'split' if (i in consec_set or i in twap_indices) else 'single'
+        elif a >= TH_SMALL:
+            k = 'mid'
+        else:
+            k = 'small'
+        cat[k]['amt'] += a
+        if d == 'buy':
+            cat[k]['buy'] += a
+        elif d == 'sell':
+            cat[k]['sell'] += a
+        if ALT_THRESHOLD is not None and a >= ALT_THRESHOLD:
+            if d == 'buy':
+                alt_buy += a
+            elif d == 'sell':
+                alt_sell += a
+        secs = to_seconds(r['time'])
+        if a >= THRESHOLD_AMOUNT and 14 * 3600 + 55 * 60 <= secs < 15 * 3600 + 25 * 60:
+            if d == 'buy':
+                late_buy += a
+            elif d == 'sell':
+                late_sell += a
+    # 約定のあった1分間（9:00〜11:29の150分＋12:30〜15:24の175分＝325分。11:30:00の約定は11:29の分に入れる）
+    for i, r in enumerate(rows):
+        if is_closing_flag[i]:
+            continue
+        m = (to_seconds(r['time']) - 9 * 3600) // 60
+        if m == 150:
+            m = 149
+        if 0 <= m <= 149 or 210 <= m <= 384:
+            minutes.add(m)
+    _pc = lambda v: v / ta * 100 if ta > 0 else 0
+    c_rows = [cat['split'], cat['single'], cat['mid'], cat['small']]
+    big_net = r1(r1(_pc(cat['split']['buy'])) + r1(_pc(cat['single']['buy']))
+                 - r1(_pc(cat['split']['sell'])) - r1(_pc(cat['single']['sell'])))
+    alt_net = r1(r1(_pc(alt_buy)) - r1(_pc(alt_sell))) if ALT_THRESHOLD is not None else None
+    late_net = r1(r1(_pc(late_buy)) - r1(_pc(late_sell)))
+    # 日中の値動き：5分ごとの高値−安値の合計 ÷ 始値（大引けを除く）
+    bins5 = {}
+    for i, r in enumerate(rows):
+        if is_closing_flag[i]:
+            continue
+        b = to_seconds(r['time']) // 300
+        lo_hi = bins5.get(b)
+        bins5[b] = (min(lo_hi[0], r['price']), max(lo_hi[1], r['price'])) if lo_hi else (r['price'], r['price'])
+    day_range_pct = (sum(h - l for l, h in bins5.values()) / opening_price * 100) if opening_price else 0
+    vwap_diff = (closing_price / day_vwap - 1) * 100 if day_vwap > 0 else 0
+    close_cmp = ''
+    if has_closing:
+        ci = is_closing_flag.index(True)
+        if ci > 0:
+            pv = rows[ci - 1]['price']
+            close_cmp = '上' if closing_price > pv else ('下' if closing_price < pv else '同')
+    n_trades = sum(1 for f in is_closing_flag if not f)
+    cover_pct = len(minutes) / 325 * 100
+
+    # ============================================================
     # 出力
     # ============================================================
     output = []
@@ -1034,6 +1135,22 @@ def main():
         str(max_vol_price), f"{inst_buy_pct_zaraba:.1f}", str(len(twap_indices))
     ])
     output.append(paste2)
+
+    output.append("")
+    output.append("【３．貼り付け用（タブ区切り）】")
+    output.append("（v1.17の新しい分類：大口・分割／大口・単発／中口／小口の金額・比率・買い・売り、大口ネット率、確かめ用の大口ネット率、"
+                  "寄り付き・後場寄り・大引けの金額・比率・値段、大引けの直前との比較、VWAP、終値とVWAPの差、日中の値動き、"
+                  "引け前30分の大口ネット、約定の件数、約定のあった1分間の割合）")
+    p3 = []
+    for cr in c_rows:
+        p3 += [str(cr['amt']), f"{_pc(cr['amt']):.1f}", f"{_pc(cr['buy']):.1f}", f"{_pc(cr['sell']):.1f}"]
+    p3 += [f"{big_net:.1f}", '' if alt_net is None else f"{alt_net:.1f}"]
+    for k in ('open', 'pm_open', 'close'):
+        p3 += [str(auc[k]['amt']), f"{_pc(auc[k]['amt']):.1f}", '' if auc[k]['price'] is None else str(auc[k]['price'])]
+    p3 += [close_cmp, f"{day_vwap:.2f}", f"{vwap_diff:.2f}", f"{day_range_pct:.2f}", f"{late_net:.1f}",
+           str(n_trades), f"{cover_pct:.1f}"]
+    output.append("\t".join(p3))
+    output.append("（確かめ用の大口の基準：%s）" % ('なし' if ALT_THRESHOLD is None else format_number(ALT_THRESHOLD) + '円'))
 
     output.append("")
     output.append("【需給構造判定用の数値】")
