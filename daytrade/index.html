@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>デイトレ 1分足 EMAバンド</title>
+<style>
+  :root { --bg:#2b2b2b; --card:#333; --line:#4a4a4a; --text:#eee; --sub:#aaa; --ok:#7bd88f; --err:#ff8a8a; --warn-bg:#4a3d1f; --warn:#ffd27a; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:"Noto Sans JP","Hiragino Sans","Yu Gothic UI","Yu Gothic","Meiryo",sans-serif; font-size:14px; line-height:1.6; }
+  main { max-width:none; margin:0 auto; padding:12px 16px 40px; }
+  .bar { display:flex; flex-wrap:wrap; align-items:center; gap:10px 18px; background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px 14px; }
+  h1 { font-size:17px; margin:0 12px 0 0; font-weight:600; }
+  .filebtn { font:inherit; font-size:13px; padding:5px 12px; border:1px solid #777; border-radius:7px; background:#444; color:var(--text); cursor:pointer; }
+  .filebtn:hover { background:#505050; }
+  .filebtn input { display:none; }
+  .fname { font-size:12px; color:var(--sub); margin-left:6px; }
+  button { font:inherit; font-size:13px; padding:5px 12px; border:1px solid #777; border-radius:7px; background:#444; color:var(--text); cursor:pointer; }
+  .status { font-size:13px; color:var(--sub); }
+  .status.ok { color:var(--ok); } .status.err { color:var(--err); }
+  #tabs { display:flex; flex-wrap:wrap; gap:6px; margin:10px 0 8px; }
+  .tab { background:#3d3d3d; color:#9fd3ff; border-color:#555; }
+  .tab.on { background:#1f4e79; color:#fff; border-color:#5fa8e8; font-weight:600; }
+  .tab.out { color:#ff9a9a; }
+  #chart { overflow-x:auto; }
+  #chart canvas { height:auto; display:block; border-radius:6px; }
+  .empty { color:#888; padding:40px 0; text-align:center; }
+  #notes { background:var(--warn-bg); color:var(--warn); border-radius:8px; padding:6px 12px; font-size:13px; margin-top:8px; }
+  #notes p { margin:2px 0; }
+  .help { font-size:12px; color:var(--sub); margin-top:8px; }
+  .ver { font-size:12px; color:#888; margin-left:auto; }
+</style>
+</head>
+<body>
+<main>
+  <div class="bar">
+    <h1>デイトレ 1分足 EMAバンド</h1>
+    <span><label class="filebtn">日足の情報（json）<input type="file" id="info" accept=".json"></label><span class="fname" id="infoName">未選択</span></span>
+    <span><label class="filebtn">歩み値CSV（前日と当日・複数の銘柄をまとめて）<input type="file" id="csv" accept=".csv" multiple></label><span class="fname" id="csvName">未選択</span></span>
+    <button id="clear">クリア</button>
+    <span class="status" id="status"></span>
+    <span class="ver" id="ver"></span>
+  </div>
+  <div id="tabs"></div>
+  <div id="chart"></div>
+  <div id="notes" style="display:none"></div>
+  <p class="help">ファイルはこのパソコンのブラウザの中だけで処理し、どこにも送信しません。新しい歩み値CSVをダウンロードしたら、前日と当日のCSVを選び直すと、その時点までで作り直します。銘柄は上のボタンか、キーボードの ← → で切り替えます。チャートは横幅3,000で描くので、横にスクロールするか、ブラウザの拡大・縮小（Ctrl＋−／＋、80%前後で画面の幅に収まります）で見やすさを調整してください。銘柄名の後ろの △ は前日の約定のあった1分間が99%未満（注意）、× は95%未満（候補外）。</p>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
